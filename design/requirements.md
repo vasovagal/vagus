@@ -8,7 +8,7 @@ the purpose below; scope and non-goals bound them. Detailed implementation rules
 
 Capture thoughts and references as plain Markdown, organize them with
 [PARA](./methodology-para.md), and retrieve them by keyword or meaning. Use the CLI directly or
-through the Claude Code and pi skills.
+through the Claude Code and Codex skills.
 
 ## Functional requirements
 
@@ -17,7 +17,7 @@ through the Claude Code and pi skills.
   `vagus init [--icloud]` creates the skeleton explicitly; iCloud setup is fail-closed and never moves
   or recursively deletes an occupied vault.
 - **F2 — Capture without required metadata.** `vim ~/brain/00-Inbox/idea.md`, type, save — *no required frontmatter*.
-  Also the vagus-create-note skill to capture from a Claude Code or pi session. `inbox --since` can narrow
+  Also the vagus-create-note skill to capture from a Claude Code or Codex session. `inbox --since` can narrow
   the processing list by the same note-creation rule as search without requiring prior indexing.
 - **F3 — Hybrid search.** Full-text (BM25) **and** semantic (embeddings) retrieval over the vault,
   fused into one ranked result list, exposed both as a CLI (`--json`) and to coding agents. Plain
@@ -39,7 +39,7 @@ through the Claude Code and pi skills.
 - **F5 — Assisted filing.** The vagus-process-inbox skill has the agent propose a PARA destination + title +
   tags for each inbox note; on user approval, the note is moved and its frontmatter enriched.
 - **F6 — Coding-agent skills.** `vagus-create-note`, `vagus-search`, and `vagus-process-inbox` shell out to the
-  `vagus` CLI and install into Claude Code or pi's global skills directory. Search uses a bounded
+  `vagus` CLI and install into Claude Code's or Codex's global skills directory. Search uses a bounded
   10-candidate exact+reranked context, presents only grade ≥2 evidence (max 6), never pads, and
   atomically records only cited-note counters/provenance from its fixed unfiltered primary path.
   Explicit user time windows are applied natively with `--since`; filtered primary citations are

@@ -42,7 +42,7 @@ fixed-gate experiment; no alternate is implemented or default.
 | Reproducible retrieval evaluation + fusion gate | core `vagus` | `vagus eval` schema 2 + named relevance diagnostic + fixed paired `eval-gate` | implemented (ADRs 0024–0026) |
 | Atomic cited-note presentation provenance | core + tier-2 skill | strict run/event schema, binary+pipeline+corpus identity, capped-tail truth | implemented (ADR 0021 amendment) |
 | Local generative rewriter/HyDE (`vagus rewrite`, `search --smart`, tier 1) | core `vagus` (feature-gated `generate`) | **candle** — qmd's `qmd-query-expansion-1.7B` GGUF | implemented (ADR 0016) |
-| Bounded exact+reranked full-body judge (tier 2) | search Agent Skill (Claude Code / pi) | Opus (10 candidates; grade≥2; max 6) | implemented (milestone 3) |
+| Bounded exact+reranked full-body judge (tier 2) | search Agent Skill (Claude Code / Codex) | Opus (10 candidates; grade≥2; max 6) | implemented (milestone 3) |
 | Networked capture (Slack, GitHub, …) | `vagus-<name>` plugins | per-plugin | implemented mechanism (ADR 0010/0011) |
 
 **Why advanced search is *not* a plugin:** the plugin protocol is capture-shaped (one-way
@@ -65,7 +65,7 @@ and typed output on candle, and a jina cross-encoder for fastembed's reranker in
   reranked bodies at radius 0, presents at most six nonredundant grade ≥2 results, and retries once
   only if none qualify. It never recomputes RRF. Unfiltered primary citations record provenance and
   counters without query text; explicit `--since` windows use ordinary JSON and counter-only ticks.
-  Retries are unticked. Claude Code and pi use the same skill; process-inbox shares the duration grammar.
+  Retries are unticked. Claude Code and Codex use the same skill; process-inbox shares the duration grammar.
 
 ## Deferred / not building
 

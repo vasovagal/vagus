@@ -1,18 +1,18 @@
 # vagus skills
 
 Install the three bundled [Agent Skills](https://agentskills.io/) to capture, retrieve, and file
-Vagus notes in Claude Code or pi. They call `vagus` on `PATH`; no separate scripts implement the CLI.
+Vagus notes in Claude Code or Codex. They call `vagus` on `PATH`; no separate scripts implement the CLI.
 [Install](#install), [migrate old names](#upgrading-the-old-names), or [edit a skill](#contributing-to-a-skill).
 
-| Skill | Claude Code | pi | Action |
+| Skill | Claude Code | Codex | Action |
 |---|---|---|---|
-| `vagus-create-note` | `/vagus-create-note "title"` | `/skill:vagus-create-note title` | Capture into the inbox |
-| `vagus-search` | `/vagus-search <query>` | `/skill:vagus-search <query>` | Retrieve notes; pass requested time windows to `--since` |
-| `vagus-process-inbox` | `/vagus-process-inbox` | `/skill:vagus-process-inbox` | Propose PARA filing; confirm each move |
+| `vagus-create-note` | `/vagus-create-note "title"` | `$vagus-create-note title` | Capture into the inbox |
+| `vagus-search` | `/vagus-search <query>` | `$vagus-search <query>` | Retrieve notes; pass requested time windows to `--since` |
+| `vagus-process-inbox` | `/vagus-process-inbox` | `$vagus-process-inbox` | Propose PARA filing; confirm each move |
 
 These names describe current source. Release **v0.14.1** bundles `create-note`, `search`, and
 `process-inbox`; installing that binary again does not rename them. Use `vagus skills list` to check
-your installed inventory.
+your installed inventory. The Codex target requires a newer build.
 
 Generic “make a note” or “save this” requests capture into Vagus; “find that idea in my notes”
 retrieves without creating a note. Explicit repo files, release notes, or another notes app override
@@ -29,13 +29,13 @@ Skills are embedded in the binary with `include_str!`; no clone is needed:
 
 ```sh
 vagus skills install                 # Claude Code (default): ~/.claude/skills
-vagus skills install --agent pi      # pi: ~/.pi/agent/skills
-vagus skills list --agent pi         # bundled skills + pi install status
+vagus skills install --agent codex   # Codex: $CODEX_HOME/skills (~/.codex/skills)
+vagus skills list --agent codex      # bundled skills + Codex install status
 ```
 
-`CLAUDE_CONFIG_DIR` and `PI_CODING_AGENT_DIR` override the respective config roots; `--dir` selects
-an installation directory directly. After upgrading Vagus, install again for each agent. Pi loads
-skills at session startup; use `/reload` in an existing session.
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME` override the respective config roots; `--dir` selects
+an installation directory directly. After upgrading Vagus, install again for each agent.
+Start a new Codex session to pick up the files.
 
 For the current names, installation leaves identical files alone, backs up hand-edited `SKILL.md`
 to `SKILL.md.bak`, and skips symlinks. `--force` replaces symlinks and divergent files without backup.
@@ -69,14 +69,13 @@ for s in vagus-create-note vagus-search vagus-process-inbox; do
   ln -sfn "$PWD/skills/$s" ~/.claude/skills/"$s"
 done
 
-# pi (or use $PI_CODING_AGENT_DIR/skills when that variable is set)
-mkdir -p ~/.pi/agent/skills
+# Codex (or use $CODEX_HOME/skills when that variable is set)
+mkdir -p ~/.codex/skills
 for s in vagus-create-note vagus-search vagus-process-inbox; do
-  ln -sfn "$PWD/skills/$s" ~/.pi/agent/skills/"$s"
+  ln -sfn "$PWD/skills/$s" ~/.codex/skills/"$s"
 done
 ```
 
 `vagus skills install` skips these symlinks unless `--force` is used. Shared frontmatter follows
-the Agent Skills standard; pi ignores unsupported Claude Code fields. Explicit pi invocations append
-arguments as plain text after the expanded skill block; Claude Code substitutes the 0-based `$0`
-placeholder.
+the Agent Skills standard. Claude Code substitutes the 0-based `$0` placeholder; Codex takes
+the title from the text after an explicit `$vagus-create-note` mention.

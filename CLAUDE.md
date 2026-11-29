@@ -1,7 +1,7 @@
 # CLAUDE.md — vagus
 
 `vagus` is a local-first **PARA second brain**: a Rust CLI providing hybrid full-text + semantic
-search over a plain-Markdown vault in iCloud, plus Agent Skills for Claude Code and pi.
+search over a plain-Markdown vault in iCloud, plus Agent Skills for Claude Code and Codex.
 
 **Before any architectural change, read [`design/`](./design/).** It holds the requirements, the ADRs
 (what we considered and why), the tradeoff study, and the prior-art survey. When you change a decision,
@@ -89,7 +89,7 @@ canonical invariant list and is **binding** — the summary below must stay in s
     Python/Node/TS; static C++ inference libs are in-character — ADR 0014). Retrieval is three-tier,
     channel-selected (ADR 0012): (0) bare `vagus search` = RRF floor; (1) `--smart`/`--rerank`/`--rewrite`
     = shell + local models, offline; (2) the bundled search skill (`/vagus-search` in Claude Code,
-    `/skill:vagus-search` in pi) = Opus over 10 exact+reranked bodies at rerank-context radius 0, grade≥2
+    `$vagus-search` in Codex) = Opus over 10 exact+reranked bodies at rerank-context radius 0, grade≥2
     only, max 6 presented, one fallback only if none survive. Its fixed unfiltered primary atomically
     logs provenance and counters for cited notes without query content; explicit user time windows use
     native `--since`, preserve it on retry, and record primary citations counter-only because filtered
@@ -150,7 +150,7 @@ brew tap and choose their own home/vault paths; follow the README when helping t
 ~/.local/share/vagus/       # index: tantivy/ + meta.db + config.toml   (OUTSIDE iCloud)
 ~/Library/Caches/vagus/models/   # cached ONNX models: embedder + optional reranker  (OUTSIDE iCloud)
 ~/.claude/skills/{vagus-create-note,vagus-search,vagus-process-inbox}/   # Claude Code skill installs
-~/.pi/agent/skills/{vagus-create-note,vagus-search,vagus-process-inbox}/  # pi skill installs (both shell out to `vagus`)
+~/.codex/skills/{vagus-create-note,vagus-search,vagus-process-inbox}/    # Codex skill installs (both shell out to `vagus`)
 ```
 
 ## Build / test / run
@@ -188,11 +188,13 @@ A successful tag workflow also validates all three public release assets and upd
 `vasovagal.github.io` through the Vagus-specific `LANDING_PAGE_DEPLOY_KEY`, producing an idempotent
 `vagus bumped to X.Y.Z` site commit. The deploy key can write only the landing-page repository.
 
-**Every release propagates to the tap, same cycle.** A release is not done until
-`vasovagal/homebrew-tap/Formula/vagus.rb` serves the new version: wait for `release.yml` to publish
-the GitHub release, then render and push the formula (`VERSION=X.Y.Z scripts/render-formula.sh`,
-commit "vagus X.Y.Z" to the tap). Manual by design — CI never writes the tap — so the tap bump is
-part of cutting the release, never a follow-up left for later. Finish by upgrading the local
+**Every stable release propagates to the tap, same cycle.** After validating the three public assets,
+`release.yml` renders and publishes `vasovagal/homebrew-tap/Formula/vagus.rb` through a short-lived,
+tap-only GitHub App token. Re-runs are idempotent and older releases cannot downgrade the tap. Provision
+the org App with Contents write installed only on `vasovagal/homebrew-tap`; configure source repository
+variable `HOMEBREW_PUBLISHER_CLIENT_ID` and secret `HOMEBREW_PUBLISHER_PRIVATE_KEY`. If publication
+fails, rerun the workflow (or manually render with `VERSION=X.Y.Z scripts/render-formula.sh`). The tap
+bump remains part of cutting the release, never a follow-up left for later. Finish by upgrading the local
 install from the tap: `brew update && brew upgrade vagus` (the machine's `vagus` is brew-installed,
 not cargo-installed — see Build / test / run).
 

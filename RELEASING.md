@@ -2,7 +2,7 @@
 
 Release from a green `main`, publish the native binaries, then update the shared Homebrew tap.
 A `vX.Y.Z` tag starts [the release workflow](.github/workflows/release.yml); it builds and publishes
-assets without repeating the PR tests. The site update is automated; the tap update is manual.
+assets without repeating the PR tests. The workflow updates the site and updates the tap in a separate job after validating public assets.
 
 ## Cut a release
 
@@ -18,7 +18,7 @@ assets without repeating the PR tests. The site update is automated; the tap upd
 4. Confirm the final site job succeeds. It validates the public release's exact three-asset set,
    then updates `vasovagal.github.io` using the repository-scoped `LANDING_PAGE_DEPLOY_KEY`, with
    commit `vagus bumped to X.Y.Z`. Repeated updates are idempotent; older versions leave the site unchanged.
-5. Complete [the manual tap update](#the-homebrew-tap) in the same release cycle.
+5. Verify [the tap update](#the-homebrew-tap). Rerun the workflow if that job failed.
 
 ## Upgrade notes
 
@@ -35,21 +35,21 @@ See [the indexing contract](design/guardrails.md#index-correctness).
 
 ## The Homebrew tap
 
-CI never writes the shared [`vasovagal/homebrew-tap`](https://github.com/vasovagal/homebrew-tap).
-Users install from it with:
+The formula lives in the **shared tap** `vasovagal/homebrew-tap` — not in this repo. Users tap it by name:
 
 ```sh
 brew tap vasovagal/tap
 brew install vagus
 ```
 
-After the assets publish, render the formula and commit it in your tap checkout. Replace
-`.../homebrew-tap` with that checkout's path:
-
-```sh
-VERSION=X.Y.Z scripts/render-formula.sh > .../homebrew-tap/Formula/vagus.rb
-cd .../homebrew-tap && git commit -am "vagus X.Y.Z" && git push
-```
+The release workflow validates the public three-asset contract, renders the formula, then mints a
+short-lived GitHub App installation token scoped to **only** `homebrew-tap` with Contents write. It
+commits only `Formula/vagus.rb`, retries concurrent non-fast-forward pushes, and refuses downgrade or
+same-version drift. The source release uses `GITHUB_TOKEN` only for its own assets. Provision the org App
+installed only on `vasovagal/homebrew-tap`; set source repository variable
+`HOMEBREW_PUBLISHER_CLIENT_ID` and secret `HOMEBREW_PUBLISHER_PRIVATE_KEY` (no PAT). If publication
+fails, rerun the workflow; for manual recovery render with `VERSION=X.Y.Z scripts/render-formula.sh`
+and commit only the rendered formula to the tap.
 
 Then upgrade the maintainer's Homebrew install with `brew update && brew upgrade vagus`.
 

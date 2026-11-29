@@ -35,7 +35,7 @@ Read the relevant contract before changing architecture; use the index below to 
 - [`0009-cwd-scoped-search.md`](adr/0009-cwd-scoped-search.md) — Inherit search exclusions from the working directory.
 - [`0010-plugin-subcommands.md`](adr/0010-plugin-subcommands.md) — Dispatch external `vagus-<name>` commands.
 - [`0011-plugin-protocol.md`](adr/0011-plugin-protocol.md) — Define the plugin NDJSON event stream.
-- [`0012-three-tier-retrieval.md`](adr/0012-three-tier-retrieval.md) — Select retrieval by channel; bound the search skill and its citation recording.
+- [`0012-three-tier-retrieval.md`](adr/0012-three-tier-retrieval.md) — Select retrieval by channel; bound the search skill and its citation recording for Claude Code and Codex.
 - [`0013-chunk-budget.md`](adr/0013-chunk-budget.md) — Budget chunks against model context while keeping code fences atomic.
 - [`0014-self-contained-universe.md`](adr/0014-self-contained-universe.md) — Require no managed runtime, rather than a single executable.
 - [`0015-cross-encoder-rerank.md`](adr/0015-cross-encoder-rerank.md) — Add local reranking with bounded, tokenizer-safe context.

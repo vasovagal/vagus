@@ -19,7 +19,7 @@ that agent's model and network settings apply.
   [PARA](https://fortelabs.com/blog/para/) folders listed in [Setup](#setup). Indexing and search
   never edit notes.
 - **Capture and approved filing:** write a Markdown file, use `vagus add-note`, or invoke the
-  [bundled skills](#claude-code-and-pi-skills). The filing skill asks before each move.
+  [bundled skills](#claude-code-and-codex-skills). The filing skill asks before each move.
 - **Explicit diagnostics:** inspect [semantic relevance](#set-a-relevance-floor),
   [cited-note usage](#record-presented-notes), or [retrieval evaluation](#evaluate-retrieval).
   None is a confidence score.
@@ -36,8 +36,7 @@ brew trust --tap vasovagal/tap    # Homebrew 6+: trust this third-party tap
 brew install vagus
 ```
 
-Use `brew update && brew upgrade vagus` for upgrades. Maintainers update the shared tap manually
-as part of [releasing](RELEASING.md); CI does not write it.
+Use `brew update && brew upgrade vagus` for upgrades. The [release workflow](RELEASING.md#the-homebrew-tap) updates the tap after validating published assets.
 
 ### From source
 
@@ -96,17 +95,18 @@ fi
 For a bulk import, copy Markdown into the PARA folders (or `00-Inbox/`) and run one `vagus index`;
 do not loop over `add-note`, which would load the embedder once per process.
 
-### Claude Code and pi skills
+### Claude Code and Codex skills
 
 ```sh
 vagus skills install                 # Claude Code (default): ~/.claude/skills
-vagus skills install --agent pi      # pi: ~/.pi/agent/skills
-vagus skills list --agent pi         # show pi install status
+vagus skills install --agent codex   # Codex: $CODEX_HOME/skills (~/.codex/skills)
+vagus skills list --agent codex      # show Codex install status
 ```
 
 The skill names here describe current source. Release **v0.14.1** still bundles `create-note`,
 `search`, and `process-inbox`; inspect `vagus skills list` for your installed binary. The namespaced
-skills and automatic old-name migration are not in that release.
+skills and automatic old-name migration are not in that release. The Codex target requires a
+newer build.
 
 Use `vagus-create-note` to capture, `vagus-search` to retrieve, and explicitly invoke
 `vagus-process-inbox` to propose filing moves. Generic note requests default to Vagus; explicit
@@ -115,8 +115,8 @@ not authorize capture. Search and inbox skills pass requested time windows to `-
 
 After upgrading Vagus, install again for each agent. See [installation and backup behavior](skills/README.md#install)
 and [old-name migration](skills/README.md#upgrading-the-old-names). The installer honors
-`CLAUDE_CONFIG_DIR` and `PI_CODING_AGENT_DIR`, leaves identical files alone, backs up hand edits to
-`SKILL.md.bak`, and skips symlinks unless `--force` is used. In an existing pi session, run `/reload`.
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME`, leaves identical files alone, backs up hand edits to
+`SKILL.md.bak`, and skips symlinks unless `--force` is used. Start a new Codex session to pick up the files.
 Skills are embedded in the binary; no repository clone is needed.
 
 ## Speed
@@ -178,7 +178,7 @@ vagus tick '<path>'         # counter-only usage record (normally called by the 
 vagus fame                  # most-presented existing notes
 vagus ticks                 # selection-biased rank diagnostics by pipeline + corpus
 vagus vectors export --out DIR  # coherent local vector/metadata snapshot for offline analysis
-vagus skills install        # install agent skills (--agent claude|pi; default: claude)
+vagus skills install        # install agent skills (--agent claude|codex; default: claude)
 ```
 
 ### Choose search results

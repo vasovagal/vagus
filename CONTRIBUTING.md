@@ -49,7 +49,7 @@ The commands above are local development checks; plain `cargo clippy --all-targe
 
 Follow [the release procedure](RELEASING.md#cut-a-release) after CI passes on `main`.
 Tag builds use native runners and do not repeat the PR tests. The release is not complete until
-the [manual Homebrew tap update](RELEASING.md#the-homebrew-tap) is done.
+the [Homebrew publishing job](RELEASING.md#the-homebrew-tap) has passed.
 
 ## Conventions
 
