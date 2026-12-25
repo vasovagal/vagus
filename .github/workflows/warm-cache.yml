@@ -33,7 +33,7 @@ jobs:
         include:
           # MUST mirror release.yml's build matrix (same runners + targets) so the cache the tag
           # build restores was produced on an identical platform.
-          - runner: macos-14 # Apple Silicon
+          - runner: macos-15 # Apple Silicon
             target: aarch64-apple-darwin
           - runner: ubuntu-24.04-arm # native Linux arm64
             target: aarch64-unknown-linux-gnu

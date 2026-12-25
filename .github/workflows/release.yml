@@ -41,7 +41,7 @@ jobs:
       fail-fast: false # one bad arch shouldn't sink the others (Law 19)
       matrix:
         include:
-          - runner: macos-14 # Apple Silicon
+          - runner: macos-15 # Apple Silicon
             target: aarch64-apple-darwin
           - runner: ubuntu-24.04-arm # native Linux arm64 (Law 1: native, not qemu)
             target: aarch64-unknown-linux-gnu
