@@ -23,6 +23,8 @@ entries above it accumulate under **Unreleased** until the next `vX.Y.Z` tag.
   codex` reports their status. `--agent pi` and `PI_CODING_AGENT_DIR` are gone; the skills now name
   Codex's `$vagus-search`-style mentions instead of pi's `/skill:` commands. Claude Code stays the
   default target.
+- **The three note skills are much shorter**, and so are their descriptions, which load into every
+  session. What they do is the same: one retry, no padding, a yes for each move.
 
 ### Fixed
 

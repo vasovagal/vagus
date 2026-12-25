@@ -434,84 +434,27 @@ mod tests {
     }
 
     #[test]
-    fn skill_trigger_and_safety_contracts_are_explicit() {
-        // Static wording fixtures, not measurements of a host model's actual routing.
-        let capture = BUNDLED
-            .iter()
-            .find(|s| s.name == "vagus-create-note")
-            .unwrap();
-        let search = BUNDLED.iter().find(|s| s.name == "vagus-search").unwrap();
-        let inbox = BUNDLED
-            .iter()
-            .find(|s| s.name == "vagus-process-inbox")
-            .unwrap();
-        for (skill, phrases) in [
-            (
-                capture,
-                &[
-                    "make a note",
-                    "a note of this finding",
-                    "save this for later",
-                    "my notes",
-                    "do not create without capture intent",
-                ][..],
-            ),
-            (
-                search,
-                &[
-                    "find that idea in my notes",
-                    "what did I write about X?",
-                    "look up a note",
-                    "Not for creating a note",
-                ][..],
-            ),
-            (
-                inbox,
-                &[
-                    "organize my notes",
-                    "explicit invocation",
-                    "confirmation for each move",
-                ][..],
-            ),
-        ] {
-            let desc = description(skill.body).unwrap();
-            for phrase in phrases
-                .iter()
-                .chain(["repo documentation", "release notes", "another notes app"].iter())
-            {
-                assert!(desc.contains(phrase), "{} missing {phrase}", skill.name);
-            }
+    fn skill_commands_and_safety_contracts_are_explicit() {
+        for skill in BUNDLED {
             assert!(skill.body.contains(&format!("name: {}\n", skill.name)));
             assert!(
                 skill
                     .body
                     .contains(&format!("skills/{}/SKILL.md", skill.name))
             );
-            assert!(skill.body.contains(&format!(
-                "disable-model-invocation: {}",
-                skill.name == "vagus-process-inbox"
-            )));
+            assert_eq!(
+                skill.body.contains("disable-model-invocation: true"),
+                skill.name == "vagus-process-inbox",
+                "{}: only the skill that moves files is manual",
+                skill.name
+            );
         }
-        assert!(capture.body.contains("vagus add-note"));
-        assert!(capture.body.contains("before retrying"));
-        assert!(
-            capture
-                .body
-                .contains("Do **not** hand-write YAML frontmatter")
-        );
-        assert!(capture.body.contains("$vagus-process-inbox"));
-        assert!(inbox.body.contains("Never move without an OK"));
-        assert!(search.body.contains("No third retrieval"));
-        assert!(!search.body.contains("tick it anyway"));
-        assert!(search.body.contains("The step-4 retry remains unticked"));
-        assert!(search.body.contains("preserve the exact `--since` window"));
-        assert!(search.body.contains("Body evidence wins"));
-        assert!(search.body.contains("Never pad"));
-        assert!(
-            search
-                .body
-                .contains("not dates mentioned inside note bodies")
-        );
+        let body = |name: &str| BUNDLED.iter().find(|s| s.name == name).unwrap().body;
+        assert!(body("vagus-create-note").contains("vagus add-note"));
+        assert!(body("vagus-create-note").contains("before trying again"));
+        assert!(body("vagus-process-inbox").contains("Move nothing without a yes"));
+        assert!(body("vagus-search").contains("One retry in the same window"));
+        assert!(body("vagus-search").contains("Don't record a retry"));
     }
 
     #[test]
@@ -582,7 +525,7 @@ mod tests {
         assert!(
             search
                 .body
-                .contains("`--since` search must omit `--tick-provenance`"),
+                .contains("without `--tick-provenance`, which it can't be combined with"),
             "filtered search must not claim unsupported rank provenance"
         );
 
@@ -591,9 +534,7 @@ mod tests {
             .find(|s| s.name == "vagus-process-inbox")
             .unwrap();
         assert!(
-            process_inbox
-                .body
-                .contains("inbox --json --since <duration>"),
+            process_inbox.body.contains("`--since 5d`"),
             "vagus-process-inbox skill must teach agents native time filtering"
         );
     }

@@ -1,43 +1,15 @@
 ---
 name: vagus-process-inbox
-description: Manually process the Vagus inbox, including recent items, into PARA folders (Projects/Areas/Resources/Archive). For "organize my notes", "process my inbox", or "file my notes", offer explicit invocation rather than automatic processing. Requires confirmation for each move. Explicit destinations such as repo documentation, release notes, or another notes app override Vagus.
-allowed-tools: Bash(vagus *)
+description: "File the notes in the vagus inbox into Projects, Areas, Resources and Archive, one yes at a time. Only when the user starts it."
+allowed-tools: Bash(vagus *), Read
 disable-model-invocation: true
-user-invocable: true
 ---
 
-<!-- Canonical source: github.com/vasovagal/vagus, skills/vagus-process-inbox/SKILL.md, embedded in the
-     vagus binary. `vagus skills install` writes ~/.claude/skills/vagus-process-inbox/ and
-     ~/.codex/skills/vagus-process-inbox/; the next install replaces a hand-edited copy and moves
-     the edit to SKILL.md.bak. Fix drift with a PR there, then reinstall after the release. -->
+<!-- Source: github.com/vasovagal/vagus, skills/vagus-process-inbox/SKILL.md. `vagus skills install` replaces this copy, so change it there. -->
 
-# Process the inbox
+1. `vagus inbox --json` lists it. A time window goes in the command: `--since 5d` (`h`, `d`, `m`, `y`).
+2. For each note, read `~/brain/<path>` and run `vagus file "<path>" --suggest --json`, which ranks folders by the notes already in them.
+3. Propose one folder, and a clearer title if it needs one. **Move nothing without a yes for that note.** Then `vagus file "<path>" --to "<folder>"`.
+4. Say what was filed and what's left, inside the window and outside it.
 
-Help the user empty `~/brain/00-Inbox/` by filing each note into PARA. This **moves files**, so always
-confirm each move before acting. "Organize my notes" alone does not authorize automatic invocation
-or filing; the user must invoke this skill explicitly.
-
-When invoked:
-
-1. List the inbox: `vagus inbox --json` (each item is `{path, title}`). If the user requests a time
-   window, apply it immediately with `vagus inbox --json --since <duration>` rather than listing and
-   filtering manually. Use `h` (hours), `d` (days), `m` (30-day months), or `y` (365-day years);
-   minutes use `min` (examples: `10h`, `5d`, `3m`, `1y`). For unqualified “recent,” start with `1m`
-   and tell the user which window you used. The filter uses note creation time, with filesystem mtime
-   as the fallback for bare notes.
-2. For each inbox note, in turn:
-   1. Read it with the Read tool at `~/brain/<path>` to understand it.
-   2. Get destination ideas: `vagus file "<path>" --suggest --json` — returns ranked PARA folders
-      (similar existing notes first, then the vault's PARA folders) as JSON `[{folder, score}]`.
-   3. Propose a destination: pick from the suggestions or propose a sensible PARA folder
-      (`10-Projects/<name>`, `20-Areas/<name>`, `30-Resources/<topic>`, or `40-Archive/<name>`), plus a
-      cleaned-up title if helpful.
-   4. **Ask the user to confirm** (or choose a different folder). Never move without an OK.
-   5. On confirmation: `vagus file "<path>" --to "<folder>"`. This moves the note, enriches its
-      frontmatter (`status`/`para`/`modified`), and reindexes.
-3. Summarize what was filed and what remains in the inbox. If processing was time-bounded, distinguish
-   older items outside the selected window from items still left in that window.
-
-PARA reminder — file by **actionability**: Projects = a goal with an end state; Areas = an ongoing
-responsibility/standard; Resources = a reference topic of interest; Archive = inactive items. When in
-doubt between two, prefer the more actionable bucket.
+File by what the note is for: `10-Projects/<name>` has an end, `20-Areas/<name>` is an ongoing duty, `30-Resources/<topic>` is worth knowing, `40-Archive/<name>` is over. In doubt, take the earlier one.
