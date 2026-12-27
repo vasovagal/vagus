@@ -5,7 +5,32 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use thiserror::Error;
+
+use crate::path_error::{PathError, at};
+use crate::path_safety;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("cannot resolve home directory")]
+    NoHome,
+    #[error(
+        "{label} {} resolves inside vault {} — G1 requires all derived state outside iCloud",
+        path.display(),
+        vault.display()
+    )]
+    InsideVault {
+        label: &'static str,
+        path: PathBuf,
+        vault: PathBuf,
+    },
+    #[error(transparent)]
+    Safety(#[from] path_safety::Error),
+    #[error(transparent)]
+    Path(#[from] PathError),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 /// Default embedding model + its dimensionality. Pinned into the `meta` table at index time so a
 /// change forces a `reindex` (guardrail G4). EmbeddingGemma-300M: 768-dim, 2048-token context,
@@ -43,7 +68,7 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let home = dirs::home_dir().context("cannot resolve home directory")?;
+        let home = dirs::home_dir().ok_or(Error::NoHome)?;
 
         let vault = std::env::var_os("VAGUS_VAULT")
             .map(PathBuf::from)
@@ -94,12 +119,12 @@ impl Config {
             ("data directory", &self.data_dir),
             ("model cache", &self.cache_dir),
         ] {
-            if crate::path_safety::at_or_within(path, &self.vault)? {
-                bail!(
-                    "{label} {} resolves inside vault {} — G1 requires all derived state outside iCloud",
-                    path.display(),
-                    self.vault.display()
-                )
+            if path_safety::at_or_within(path, &self.vault)? {
+                return Err(Error::InsideVault {
+                    label,
+                    path: path.clone(),
+                    vault: self.vault.clone(),
+                });
             }
         }
         Ok(())
@@ -108,10 +133,9 @@ impl Config {
     /// Create the derived-state directories (NOT the vault — that is the user's iCloud folder).
     pub fn ensure_dirs(&self) -> Result<()> {
         self.validate_storage_separation()?;
-        std::fs::create_dir_all(&self.data_dir)
-            .with_context(|| format!("creating data dir {}", self.data_dir.display()))?;
+        std::fs::create_dir_all(&self.data_dir).map_err(at("creating data dir", &self.data_dir))?;
         std::fs::create_dir_all(&self.cache_dir)
-            .with_context(|| format!("creating cache dir {}", self.cache_dir.display()))?;
+            .map_err(at("creating cache dir", &self.cache_dir))?;
         // Recheck after creation: a missing ancestor may have exposed a symlink alias meanwhile.
         self.validate_storage_separation()
     }

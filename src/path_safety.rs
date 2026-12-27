@@ -6,14 +6,33 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use thiserror::Error;
+
+use crate::path_error::{PathError, at};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("resolving current directory")]
+    CurrentDir(#[source] io::Error),
+    #[error("path {} escapes the filesystem root", .0.display())]
+    EscapesRoot(PathBuf),
+    #[error("could not resolve {} to an absolute path", .0.display())]
+    NotAbsolute(PathBuf),
+    #[error("cannot find an existing ancestor for {}", .0.display())]
+    NoExistingAncestor(PathBuf),
+    #[error(transparent)]
+    Path(#[from] PathError),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 /// Resolve `path` from the process current directory, canonicalizing its nearest existing ancestor
 /// and retaining every unresolved suffix component.
 pub fn resolve(path: &Path) -> Result<PathBuf> {
-    let cwd = std::env::current_dir().context("resolving current directory")?;
+    let cwd = std::env::current_dir().map_err(Error::CurrentDir)?;
     resolve_from(path, &cwd)
 }
 
@@ -38,14 +57,14 @@ pub fn absolute_from(path: &Path, cwd: &Path) -> Result<PathBuf> {
             Component::CurDir => {}
             Component::ParentDir => {
                 if !clean.pop() {
-                    bail!("path {} escapes the filesystem root", path.display())
+                    return Err(Error::EscapesRoot(path.to_path_buf()));
                 }
             }
             Component::Normal(part) => clean.push(part),
         }
     }
     if !clean.is_absolute() {
-        bail!("could not resolve {} to an absolute path", path.display())
+        return Err(Error::NotAbsolute(path.to_path_buf()));
     }
     Ok(clean)
 }
@@ -68,21 +87,19 @@ fn resolve_existing_ancestor(path: &Path) -> Result<PathBuf> {
     loop {
         match fs::symlink_metadata(&probe) {
             Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let name = probe.file_name().ok_or_else(|| {
-                    anyhow!("cannot find an existing ancestor for {}", path.display())
-                })?;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = probe
+                    .file_name()
+                    .ok_or_else(|| Error::NoExistingAncestor(path.to_path_buf()))?;
                 suffix.push(name.to_os_string());
                 if !probe.pop() {
-                    bail!("cannot find an existing ancestor for {}", path.display())
+                    return Err(Error::NoExistingAncestor(path.to_path_buf()));
                 }
             }
-            Err(e) => return Err(e).with_context(|| format!("inspecting {}", probe.display())),
+            Err(e) => return Err(at("inspecting", &probe)(e).into()),
         }
     }
-    let mut resolved = probe
-        .canonicalize()
-        .with_context(|| format!("resolving {}", probe.display()))?;
+    let mut resolved = probe.canonicalize().map_err(at("resolving", &probe))?;
     for part in suffix.into_iter().rev() {
         resolved.push(part);
     }

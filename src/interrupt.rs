@@ -41,6 +41,7 @@ impl Drop for Guard {
 
 #[cfg(unix)]
 fn install_handler() {
+    #[expect(unsafe_code, reason = "std has no signal API")]
     // SAFETY: a zeroed `sigaction` is a valid starting value, and `on_sigint` only touches atomics
     // and async-signal-safe libc calls. SA_RESTART keeps SQLite/tantivy I/O from seeing EINTR.
     unsafe {
@@ -61,6 +62,10 @@ fn install_handler() {
 #[cfg(unix)]
 extern "C" fn on_sigint(_signal: libc::c_int) {
     fn say(message: &[u8]) {
+        #[expect(
+            unsafe_code,
+            reason = "std's writers take locks a signal handler must not"
+        )]
         // SAFETY: write(2) is async-signal-safe; the buffer is a static byte string.
         unsafe {
             libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
@@ -69,6 +74,7 @@ extern "C" fn on_sigint(_signal: libc::c_int) {
     if ACTIVE.load(Ordering::SeqCst) == 0 {
         // Not indexing: behave exactly like the default disposition. The re-raised signal stays
         // pending until this handler returns, then terminates the process.
+        #[expect(unsafe_code, reason = "std has no signal API")]
         // SAFETY: signal(2) and raise(3) are async-signal-safe.
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
@@ -78,8 +84,14 @@ extern "C" fn on_sigint(_signal: libc::c_int) {
     }
     if REQUESTED.swap(true, Ordering::SeqCst) {
         say(b"\nvagus: aborted; the next `vagus index` redoes the uncommitted batch\n");
+        #[expect(
+            unsafe_code,
+            reason = "only _exit skips destructors from a signal handler"
+        )]
         // SAFETY: _exit(2) is async-signal-safe and skips destructors, like the default action.
-        unsafe { libc::_exit(130) };
+        unsafe {
+            libc::_exit(130)
+        };
     }
     say(b"\nvagus: finishing current task and exiting. hit ctrl-c again to exit immediately\n");
 }

@@ -7,17 +7,36 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
 use candle_transformers::models::quantized_qwen3::ModelWeights;
 use candle_transformers::utils::apply_repeat_penalty;
 use hf_hub::Repo;
-use hf_hub::api::sync::ApiBuilder;
+use hf_hub::api::sync::{ApiBuilder, ApiError};
+use thiserror::Error;
 use tokenizers::Tokenizer;
 
 use crate::config::Config;
+use crate::path_error::{PathError, at};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("init hf-hub api")]
+    Api(#[source] ApiError),
+    #[error("downloading {what}")]
+    Download { what: String, source: ApiError },
+    #[error("tokenizer missing <|im_end|>")]
+    NoEndToken,
+    #[error(transparent)]
+    Tokenizer(#[from] tokenizers::Error),
+    #[error(transparent)]
+    Candle(#[from] candle_core::Error),
+    #[error(transparent)]
+    Path(#[from] PathError),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 // qmd's fine-tuned expansion model (the faithful ape) + the upstream tokenizer (the GGUF repo has
 // none). Overridable via env so the model is swappable without a rebuild.
@@ -106,7 +125,7 @@ pub struct Rewriter {
 impl Rewriter {
     /// Load the model + tokenizer (downloading both to `cache_dir` on first use).
     pub fn new(cache_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(cache_dir).ok();
+        std::fs::create_dir_all(cache_dir).map_err(at("creating", cache_dir))?;
         let repo = std::env::var("VAGUS_REWRITE_REPO").unwrap_or_else(|_| GGUF_REPO.to_string());
         let file = std::env::var("VAGUS_REWRITE_FILE").unwrap_or_else(|_| GGUF_FILE.to_string());
         let tok_repo =
@@ -115,20 +134,25 @@ impl Rewriter {
         let api = ApiBuilder::new()
             .with_cache_dir(cache_dir.to_path_buf())
             .build()
-            .context("init hf-hub api")?;
+            .map_err(Error::Api)?;
         let gguf_path = api
             .repo(Repo::model(repo.clone()))
             .get(&file)
-            .with_context(|| format!("downloading {repo}/{file}"))?;
+            .map_err(|source| Error::Download {
+                what: format!("{repo}/{file}"),
+                source,
+            })?;
         let tok_path = api
             .repo(Repo::model(tok_repo.clone()))
             .get("tokenizer.json")
-            .with_context(|| format!("downloading {tok_repo}/tokenizer.json"))?;
+            .map_err(|source| Error::Download {
+                what: format!("{tok_repo}/tokenizer.json"),
+                source,
+            })?;
 
-        let tokenizer = Tokenizer::from_file(&tok_path).map_err(anyhow::Error::msg)?;
+        let tokenizer = Tokenizer::from_file(&tok_path)?;
         let device = select_device();
-        let mut fh = std::fs::File::open(&gguf_path)
-            .with_context(|| format!("open {}", gguf_path.display()))?;
+        let mut fh = std::fs::File::open(&gguf_path).map_err(at("open", &gguf_path))?;
         let content = gguf_file::Content::read(&mut fh).map_err(|e| e.with_path(&gguf_path))?;
         let model = ModelWeights::from_gguf(content, &mut fh, &device)?;
 
@@ -136,7 +160,7 @@ impl Rewriter {
             .get_vocab(true)
             .get("<|im_end|>")
             .copied()
-            .context("tokenizer missing <|im_end|>")?;
+            .ok_or(Error::NoEndToken)?;
         Ok(Self {
             model,
             tokenizer,
@@ -162,12 +186,7 @@ impl Rewriter {
         let prompt = format!(
             "<|im_start|>user\n/no_think Expand this search query: {query}<|im_end|>\n<|im_start|>assistant\n"
         );
-        let prompt_ids = self
-            .tokenizer
-            .encode(prompt, true)
-            .map_err(anyhow::Error::msg)?
-            .get_ids()
-            .to_vec();
+        let prompt_ids = self.tokenizer.encode(prompt, true)?.get_ids().to_vec();
 
         let mut lp = LogitsProcessor::from_sampling(
             SEED,
@@ -205,9 +224,7 @@ impl Rewriter {
             };
             next = lp.sample(&logits)?;
         }
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(anyhow::Error::msg)
+        Ok(self.tokenizer.decode(&generated, true)?)
     }
 }
 

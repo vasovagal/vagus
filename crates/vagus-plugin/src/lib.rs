@@ -87,6 +87,12 @@ enum Mode {
     Human,
 }
 
+fn write_line(ev: &Event) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", ev.to_line()?)?;
+    out.flush()
+}
+
 /// Emits [`Event`]s to core (NDJSON mode) or renders them for a human (standalone mode).
 ///
 /// Construct with [`Emitter::from_env`]. The mode is chosen by [`protocol_mode`]; callers write the
@@ -115,9 +121,9 @@ impl Emitter {
     fn send(&self, ev: &Event) {
         match self.mode {
             Mode::Ndjson => {
-                let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{}", ev.to_line());
-                let _ = out.flush();
+                if let Err(error) = write_line(ev) {
+                    eprintln!("error: could not send an event to vagus: {error}");
+                }
             }
             Mode::Human => self.render_human(ev),
         }
@@ -217,7 +223,7 @@ impl Emitter {
     /// Guards (contract): `relpath` must end in `.md` and must not escape the vault root. Parent
     /// directories are created. Returns the absolute path written.
     pub fn write_note(&self, relpath: &str, body: &str) -> std::io::Result<PathBuf> {
-        let abs = self.resolve_note_path(relpath)?;
+        let abs = note_path(vault(), relpath)?;
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -229,7 +235,7 @@ impl Emitter {
 
     /// Append to (or create) a Markdown note and emit [`NoteAction::Append`].
     pub fn append_note(&self, relpath: &str, body: &str) -> std::io::Result<PathBuf> {
-        let abs = self.resolve_note_path(relpath)?;
+        let abs = note_path(vault(), relpath)?;
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -241,35 +247,35 @@ impl Emitter {
         self.note(relpath, NoteAction::Append);
         Ok(abs)
     }
+}
 
-    fn resolve_note_path(&self, relpath: &str) -> std::io::Result<PathBuf> {
-        use std::io::{Error, ErrorKind};
-        let root = vault().ok_or_else(|| {
-            Error::new(
-                ErrorKind::NotFound,
-                "no vault: $VAGUS_VAULT unset and ~/brain not found",
-            )
-        })?;
-        if !relpath.ends_with(".md") {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("plugins may only write .md files into the vault: {relpath:?}"),
-            ));
-        }
-        let rel = Path::new(relpath);
-        // Reject absolute paths and any `..` component — the note must stay under the vault (G1/G16).
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("note path must be vault-relative with no `..`: {relpath:?}"),
-            ));
-        }
-        Ok(root.join(rel))
+fn note_path(vault: Option<PathBuf>, relpath: &str) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let root = vault.ok_or_else(|| {
+        Error::new(
+            ErrorKind::NotFound,
+            "no vault: $VAGUS_VAULT unset and ~/brain not found",
+        )
+    })?;
+    if !relpath.ends_with(".md") {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("plugins may only write .md files into the vault: {relpath:?}"),
+        ));
     }
+    let rel = Path::new(relpath);
+    // Reject absolute paths and any `..` component — the note must stay under the vault (G1/G16).
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("note path must be vault-relative with no `..`: {relpath:?}"),
+        ));
+    }
+    Ok(root.join(rel))
 }
 
 #[cfg(test)]
@@ -278,16 +284,13 @@ mod tests {
 
     #[test]
     fn rejects_non_md_and_escapes() {
-        // Force a known vault via env so the test is hermetic.
-        unsafe {
-            std::env::set_var(protocol::ENV_VAULT, "/tmp/vagus-test-vault");
-        }
-        let e = Emitter { mode: Mode::Human };
-        assert!(e.resolve_note_path("notes/x.txt").is_err()); // not .md
-        assert!(e.resolve_note_path("../escape.md").is_err()); // escapes vault
-        assert!(e.resolve_note_path("/abs/x.md").is_err()); // absolute
-        let ok = e.resolve_note_path("30-Resources/slack/a.md").unwrap();
-        assert!(ok.ends_with("30-Resources/slack/a.md"));
-        assert!(ok.starts_with("/tmp/vagus-test-vault"));
+        let resolve = |relpath: &str| note_path(Some("/vault".into()), relpath);
+        assert!(resolve("notes/x.txt").is_err());
+        assert!(resolve("../escape.md").is_err());
+        assert!(resolve("/abs/x.md").is_err());
+        assert_eq!(
+            resolve("30-Resources/slack/a.md").unwrap(),
+            Path::new("/vault/30-Resources/slack/a.md")
+        );
     }
 }

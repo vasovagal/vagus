@@ -10,7 +10,6 @@
 //! These config files live in the user's *code* directories (e.g. `~/code/viasat/.vagus/`), never
 //! in the iCloud vault (invariant: only Markdown lives in the vault).
 
-use anyhow::Result;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -43,11 +42,11 @@ impl Scope {
     /// Discover by walking up from the process CWD to `$HOME` (inclusive) or the filesystem root.
     ///
     /// Never errors in practice: a missing CWD or unreadable/invalid config yields an inert scope.
-    pub fn discover() -> Result<Self> {
+    pub fn discover() -> Self {
         let Ok(start) = std::env::current_dir() else {
-            return Ok(Self::none());
+            return Self::none();
         };
-        Ok(Self::discover_from(&start, dirs::home_dir().as_deref()))
+        Self::discover_from(&start, dirs::home_dir().as_deref())
     }
 
     /// Testable core of [`Scope::discover`]. Walks `start` and its ancestors, unioning each config's
@@ -223,7 +222,9 @@ mod tests {
     }
     impl Drop for TmpDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("removing {}: {error}", self.0.display());
+            }
         }
     }
 

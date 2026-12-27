@@ -210,6 +210,10 @@ pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
     }
 
     for ev in Parser::new(&md) {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "pulldown-cmark's markup events carry no text to index"
+        )]
         match ev {
             Event::Start(Tag::Heading { level, .. }) => {
                 in_heading = Some(level_num(level));
@@ -380,8 +384,9 @@ fn pack_section(segs: &[Seg]) -> Vec<String> {
         let oversize = estimate_tokens(p) > budget; // only an atomic code block can be oversize
         let would = estimate_tokens(&overlap) + estimate_tokens(&cur) + estimate_tokens(p);
         if !cur.is_empty() && (oversize || would > budget) {
-            out.push(assemble(&overlap, &cur));
-            overlap = overlap_tail(out.last().unwrap());
+            let full = assemble(&overlap, &cur);
+            overlap = overlap_tail(&full);
+            out.push(full);
             cur.clear();
         }
         if !cur.is_empty() {
@@ -389,8 +394,9 @@ fn pack_section(segs: &[Seg]) -> Vec<String> {
         }
         cur.push_str(p);
         if oversize {
-            out.push(assemble(&overlap, &cur));
-            overlap = overlap_tail(out.last().unwrap());
+            let full = assemble(&overlap, &cur);
+            overlap = overlap_tail(&full);
+            out.push(full);
             cur.clear();
         }
     }

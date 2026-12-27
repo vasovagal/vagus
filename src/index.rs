@@ -12,23 +12,75 @@
 //! vectors, and a `vec_dirty` flag makes the next run repack the sidecar from them.
 
 use std::collections::HashSet;
-use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use tantivy::IndexWriter;
+use tantivy::{IndexWriter, TantivyError};
+use thiserror::Error;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::chunk::{Chunk, chunk_markdown, parse_frontmatter};
-use crate::config::{CHUNK_VERSION, Config, EMBED_DIMS, EMBED_MODEL, VEC_INDEX_VERSION};
-use crate::db::Db;
-use crate::embed::{DOC_RECIPE, Embedder, PRE_PINNING_RECIPE};
-use crate::lex::Lex;
+use crate::config::{self, CHUNK_VERSION, Config, EMBED_DIMS, EMBED_MODEL, VEC_INDEX_VERSION};
+use crate::db::{self, Db, StoredChunk};
+use crate::embed::{self, DOC_RECIPE, Embedder, PRE_PINNING_RECIPE};
+use crate::lex::{self, Lex};
+use crate::path_error::{PathError, at};
 use crate::util::{key_for, note_created_at_secs, now_unix, sha256_hex};
-use crate::vector::{UsearchIndex, VectorIndex};
+use crate::vector::{self, UsearchIndex, VectorIndex};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error(transparent)]
+    Interrupted(#[from] Interrupted),
+    #[error("another vagus index run is in progress ({})", .0.display())]
+    InProgress(PathBuf),
+    #[error("vault not found: {} (set VAGUS_VAULT or create the vault + ~/brain symlink)", .0.display())]
+    VaultNotFound(PathBuf),
+    #[error(
+        "embedding identity changed ({model} {dims} -> {EMBED_MODEL} {EMBED_DIMS}); run `vagus reindex`"
+    )]
+    IdentityChanged { model: String, dims: String },
+    #[error("embedding recipe changed ({stored} -> {current}); run `vagus reindex`")]
+    RecipeChanged { stored: String, current: String },
+    #[error(transparent)]
+    Config(#[from] config::Error),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+    #[error(transparent)]
+    Lex(#[from] lex::Error),
+    #[error(transparent)]
+    Tantivy(#[from] TantivyError),
+    #[error(transparent)]
+    Embed(#[from] embed::Error),
+    #[error(transparent)]
+    Vector(#[from] vector::Error),
+    #[error(transparent)]
+    Path(#[from] PathError),
+}
+
+impl Error {
+    pub fn interrupted(&self) -> Option<&Interrupted> {
+        match self {
+            Self::Interrupted(stopped) => Some(stopped),
+            Self::InProgress(_)
+            | Self::VaultNotFound(_)
+            | Self::IdentityChanged { .. }
+            | Self::RecipeChanged { .. }
+            | Self::Config(_)
+            | Self::Db(_)
+            | Self::Lex(_)
+            | Self::Tantivy(_)
+            | Self::Embed(_)
+            | Self::Vector(_)
+            | Self::Path(_) => None,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 /// Checkpoint cadence (ADR 0029): commit tantivy and bless the batch's `pending` rows after this many
 /// indexed files…
@@ -65,11 +117,17 @@ pub enum IndexMode {
 
 impl IndexMode {
     fn is_full(self) -> bool {
-        matches!(self, Self::Full)
+        match self {
+            Self::Full => true,
+            Self::Incremental | Self::AutoRefresh | Self::Since { .. } => false,
+        }
     }
 
     fn force_refresh(self, mtime: f64) -> bool {
-        matches!(self, Self::Since { cutoff } if mtime >= cutoff as f64)
+        match self {
+            Self::Since { cutoff } => mtime >= cutoff as f64,
+            Self::Incremental | Self::AutoRefresh | Self::Full => false,
+        }
     }
 }
 
@@ -115,23 +173,14 @@ pub struct IndexTimings {
 
 /// A run stopped by Ctrl-C. Everything indexed before the interrupt was committed at a checkpoint;
 /// deletions, the rebuild-marker clear, and the usearch repack wait for the next run.
-#[derive(Debug)]
+#[derive(Debug, Error)]
+#[error(
+    "interrupted with {remaining} vault file(s) not yet checked; everything before that is committed. Run `vagus index` to resume."
+)]
 pub struct Interrupted {
     /// Snapshot files the run never reached.
     pub remaining: usize,
 }
-
-impl fmt::Display for Interrupted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "interrupted with {} vault file(s) not yet checked; everything before that is committed. Run `vagus index` to resume.",
-            self.remaining
-        )
-    }
-}
-
-impl std::error::Error for Interrupted {}
 
 /// What an interrupted run left for the next `vagus index`, reported by `vagus doctor` (ADR 0029).
 #[derive(Debug)]
@@ -178,18 +227,11 @@ fn lock_index(cfg: &Config) -> Result<fs::File> {
         .write(true)
         .truncate(false)
         .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
+        .map_err(at("opening", &path))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => {
-            bail!(
-                "another vagus index run is in progress ({})",
-                path.display()
-            )
-        }
-        Err(fs::TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("locking {}", path.display()))
-        }
+        Err(fs::TryLockError::WouldBlock) => Err(Error::InProgress(path)),
+        Err(fs::TryLockError::Error(error)) => Err(at("locking", &path)(error).into()),
     }
 }
 
@@ -222,7 +264,7 @@ pub fn walk_vault(vault: &Path) -> Result<Vec<PathBuf>> {
         .into_iter()
         .filter_entry(|e| !is_hidden(e))
     {
-        let entry = entry.with_context(|| format!("walking vault {}", vault.display()))?;
+        let entry = entry.map_err(|e| at("walking vault", vault)(e.into()))?;
         if entry.file_type().is_file() && is_markdown(entry.path()) {
             paths.push(entry.into_path());
         }
@@ -250,13 +292,13 @@ fn snapshot_vault(vault: &Path) -> Result<Vec<VaultFile>> {
                 .unwrap_or(&abs)
                 .to_string_lossy()
                 .to_string();
-            let mtime = mtime_secs(&abs).with_context(|| format!("stat {}", abs.display()))?;
+            let mtime = mtime_secs(&abs).map_err(at("stat", &abs))?;
             Ok(VaultFile { abs, rel, mtime })
         })
         .collect()
 }
 
-fn mtime_secs(path: &Path) -> Result<f64> {
+fn mtime_secs(path: &Path) -> io::Result<f64> {
     let modified = fs::metadata(path)?.modified()?;
     Ok(modified
         .duration_since(UNIX_EPOCH)
@@ -291,10 +333,11 @@ pub fn run_timed(
     // Lazily loaded on the first changed file, so a no-op `index` never loads the model.
     let mut embedder: Option<Embedder> = None;
     let mut embed = |documents: Vec<String>| -> Result<Vec<Vec<f32>>> {
-        if embedder.is_none() {
-            embedder = Some(Embedder::new(&cfg.cache_dir)?);
-        }
-        embedder.as_mut().unwrap().embed_documents(documents)
+        let embedder = match &mut embedder {
+            Some(embedder) => embedder,
+            None => embedder.insert(Embedder::new(&cfg.cache_dir)?),
+        };
+        Ok(embedder.embed_documents(documents)?)
     };
     run_with(
         cfg,
@@ -344,10 +387,7 @@ fn run_with(
         checkpoint_interval,
     } = hooks;
     if !cfg.vault.exists() {
-        bail!(
-            "vault not found: {} (set VAGUS_VAULT or create the vault + ~/brain symlink)",
-            cfg.vault.display()
-        );
+        return Err(Error::VaultNotFound(cfg.vault.clone()));
     }
     cfg.ensure_dirs()?;
     let _lock = lock_index(cfg)?;
@@ -396,7 +436,9 @@ fn run_with(
     if resume {
         mode = match mode {
             IndexMode::Full => IndexMode::Incremental,
-            other => other,
+            mode @ (IndexMode::Incremental | IndexMode::AutoRefresh | IndexMode::Since { .. }) => {
+                mode
+            }
         };
         eprintln!(
             "vagus: resuming an interrupted rebuild ({} notes already indexed)…",
@@ -414,10 +456,12 @@ fn run_with(
         db.meta_set(META_REBUILD_PENDING, "1")?;
         db.meta_set(META_VEC_DIRTY, "1")?;
         db.clear_all()?;
-        let _ = fs::remove_dir_all(cfg.tantivy_dir());
+        let tantivy_dir = cfg.tantivy_dir();
+        absent_is_fine(fs::remove_dir_all(&tantivy_dir)).map_err(at("removing", &tantivy_dir))?;
         // The usearch sidecar is a derived cache; `clear_all` doesn't touch it, so drop it explicitly
         // or a stale index would survive the rebuild (ADR 0019/G5).
-        let _ = fs::remove_file(cfg.vector_path());
+        let vector_path = cfg.vector_path();
+        absent_is_fine(fs::remove_file(&vector_path)).map_err(at("removing", &vector_path))?;
     }
     let lex = Lex::open(&cfg.tantivy_dir())?;
     let mut writer = lex.writer()?;
@@ -428,11 +472,14 @@ fn run_with(
         && let (Some(m), Some(d)) = (db.meta_get("embed_model")?, db.meta_get("embed_dims")?)
         && (m != EMBED_MODEL || d != dims)
     {
-        bail!("embedding identity changed ({m} {d} -> {EMBED_MODEL} {dims}); run `vagus reindex`");
+        return Err(Error::IdentityChanged { model: m, dims: d });
     }
     let recipe = DOC_RECIPE.identity();
     if !full_reindex && let Some(stored) = recipe_change(&db)? {
-        bail!("embedding recipe changed ({stored} -> {recipe}); run `vagus reindex`");
+        return Err(Error::RecipeChanged {
+            stored,
+            current: recipe,
+        });
     }
     db.meta_set("embed_model", EMBED_MODEL)?;
     db.meta_set("embed_dims", &dims)?;
@@ -556,7 +603,7 @@ fn run_with(
                 break 'file heal_bm25(&db, &lex, &writer, &rel, &bm25_repair)?;
             }
 
-            let bytes = fs::read(&abs).with_context(|| format!("read {}", abs.display()))?;
+            let bytes = fs::read(&abs).map_err(at("read", &abs))?;
             let sha = sha256_hex(&bytes);
             if !force_refresh
                 && let Some((_, old_sha)) = prior
@@ -599,9 +646,9 @@ fn run_with(
                 // Pending rows imply `vec_dirty`, so the sidecar is normally repacked from the BLOBs
                 // after the loop. Mirror the vectors anyway in case it is being mutated in place.
                 if let Some(vi) = vindex.as_ref() {
-                    for (id, vector) in &stored {
-                        vi.remove(key_for(id))?;
-                        vi.add(key_for(id), vector)?;
+                    for StoredVector { chunk_id, vector } in &stored {
+                        vi.remove(key_for(chunk_id))?;
+                        vi.add(key_for(chunk_id), vector)?;
                     }
                 }
                 let t0 = Instant::now();
@@ -792,27 +839,37 @@ fn checkpoint(
 /// bodies mean equal vectors, whichever run or crash left the rows. A matching sha proves nothing:
 /// `upsert_file_pending` stamps the new hash before `replace_chunks`, so a crash between them leaves
 /// the new hash over the OLD, fully embedded rows. Comparing bodies catches exactly that.
-#[allow(clippy::type_complexity)]
-fn reusable_embeddings(
-    db: &Db,
-    rel: &str,
-    chunks: &[Chunk],
-) -> Result<Option<Vec<(String, Vec<f32>)>>> {
+struct StoredVector {
+    chunk_id: String,
+    vector: Vec<f32>,
+}
+
+fn reusable_embeddings(db: &Db, rel: &str, chunks: &[Chunk]) -> Result<Option<Vec<StoredVector>>> {
     let stored = db.chunk_rows_with_embeddings(rel)?;
     if stored.len() != chunks.len() {
         return Ok(None);
     }
     let mut vectors = Vec::with_capacity(stored.len());
     // `chunk_markdown` assigns ords sequentially and rows come back ORDER BY ord: compare by position.
-    for ((row, embedding), fresh) in stored.into_iter().zip(chunks) {
+    for (
+        StoredChunk {
+            chunk: row,
+            embedding,
+        },
+        fresh,
+    ) in stored.into_iter().zip(chunks)
+    {
         let same = row.id == fresh.id
             && row.ord == fresh.ord
             && row.kind == fresh.kind
             && row.heading_path == fresh.heading_path
             && row.body == fresh.body;
         match embedding {
-            Some(vector) if same && vector.len() == EMBED_DIMS => vectors.push((row.id, vector)),
-            _ => return Ok(None),
+            Some(vector) if same && vector.len() == EMBED_DIMS => vectors.push(StoredVector {
+                chunk_id: row.id,
+                vector,
+            }),
+            Some(_) | None => return Ok(None),
         }
     }
     Ok(Some(vectors))
@@ -846,7 +903,14 @@ fn heal_bm25(
 }
 
 fn committed_files(db: &Db) -> Result<i64> {
-    db.count("SELECT count(*) FROM files WHERE pending=0")
+    Ok(db.count("SELECT count(*) FROM files WHERE pending=0")?)
+}
+
+fn absent_is_fine(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
 }
 
 fn human_elapsed(elapsed: Duration) -> String {
@@ -990,7 +1054,11 @@ mod tests {
             0,
             "selected file was really rebuilt rather than mtime/hash-skipped"
         );
-        assert_eq!(db.fame(10, true).unwrap()[0].1, 1, "ticks are preserved");
+        assert_eq!(
+            db.fame(10, true).unwrap()[0].ticks,
+            1,
+            "ticks are preserved"
+        );
         assert_eq!(
             UsearchIndex::view(&cfg.vector_path(), EMBED_DIMS)
                 .unwrap()
@@ -1093,8 +1161,8 @@ mod tests {
         let db = Db::open(&cfg.db_path()).unwrap();
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, "20-Areas/foo.md");
-        assert_eq!(rows[0].1, 2, "fame unchanged across reindex");
+        assert_eq!(rows[0].path, "20-Areas/foo.md");
+        assert_eq!(rows[0].ticks, 2, "fame unchanged across reindex");
         assert_eq!(db.count("SELECT count(*) FROM tick_runs").unwrap(), 1);
         assert_eq!(db.count("SELECT count(*) FROM tick_events").unwrap(), 1);
     }
@@ -1135,7 +1203,9 @@ mod tests {
                 let call = self.calls.get() + 1;
                 self.calls.set(call);
                 if self.crash_on_call == Some(call) {
-                    bail!("injected crash while embedding");
+                    return Err(Error::VaultNotFound(
+                        "injected crash while embedding".into(),
+                    ));
                 }
                 let vectors = documents
                     .iter()
@@ -1321,7 +1391,7 @@ mod tests {
             ..Fake::default()
         };
         let error = stop.run(&cfg, IndexMode::Full, usize::MAX).unwrap_err();
-        assert_eq!(error.downcast_ref::<Interrupted>().unwrap().remaining, 2);
+        assert_eq!(error.interrupted().unwrap().remaining, 2);
         {
             let db = Db::open(&cfg.db_path()).unwrap();
             assert_eq!(committed_files(&db).unwrap(), 2);
@@ -1399,7 +1469,7 @@ mod tests {
         let error = Fake::default()
             .run(&cfg, IndexMode::Incremental, 64)
             .unwrap_err();
-        assert!(error.to_string().contains("in progress"), "{error}");
+        assert!(matches!(error, Error::InProgress(_)), "{error}");
         drop(held);
         assert!(!run_in_progress(&cfg));
     }
@@ -1428,7 +1498,8 @@ mod tests {
         assert!(
             stop.run(&cfg, IndexMode::Incremental, 1)
                 .unwrap_err()
-                .is::<Interrupted>()
+                .interrupted()
+                .is_some()
         );
         let db = Db::open(&cfg.db_path()).unwrap();
         assert_eq!(leftovers(&db).unwrap().pending_files, 2);
@@ -1454,10 +1525,10 @@ mod tests {
         let index = UsearchIndex::view(&cfg.vector_path(), EMBED_DIMS).unwrap();
         let rows = db.chunk_rows_with_embeddings(path).unwrap();
         !rows.is_empty()
-            && rows.iter().all(|(chunk, vector)| {
-                let hits = index.search(vector.as_ref().unwrap(), 64).unwrap();
+            && rows.iter().all(|row| {
+                let hits = index.search(row.embedding.as_ref().unwrap(), 64).unwrap();
                 hits.iter()
-                    .any(|(key, cosine)| *key == key_for(&chunk.id) && *cosine > 0.99)
+                    .any(|(key, cosine)| *key == key_for(&row.chunk.id) && *cosine > 0.99)
             })
     }
 
@@ -1638,9 +1709,9 @@ mod tests {
             IndexMode::Since { cutoff: 0 },
         ] {
             let refused = Fake::default();
-            let error = refused.run(&cfg, mode, 64).unwrap_err().to_string();
+            let error = refused.run(&cfg, mode, 64).unwrap_err();
             assert!(
-                error.contains("embedding recipe changed") && error.contains("run `vagus reindex`"),
+                matches!(error, Error::RecipeChanged { .. }),
                 "{mode:?}: {error}"
             );
             assert_eq!(refused.calls.get(), 0, "{mode:?} embeds nothing");
@@ -1680,7 +1751,7 @@ mod tests {
         let error = refused
             .run(&cfg, IndexMode::Incremental, usize::MAX)
             .unwrap_err();
-        assert!(error.to_string().contains("run `vagus reindex`"), "{error}");
+        assert!(matches!(error, Error::RecipeChanged { .. }), "{error}");
         assert_eq!(refused.calls.get(), 0);
         let db = Db::open(&cfg.db_path()).unwrap();
         assert_eq!(leftovers(&db).unwrap().pending_files, 3, "nothing blessed");

@@ -8,33 +8,65 @@
 use std::collections::HashSet;
 use std::path::{Component, Path};
 
-use anyhow::{Context, Result, bail, ensure};
 use chrono::{Local, TimeZone};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
+use thiserror::Error;
 
 use crate::config::Config;
-use crate::db::{Db, TickWrite};
+use crate::db::{self, Db, TickWrite};
 use crate::notes::vault_rel;
-use crate::provenance::{SCHEMA_VERSION, TickEventBatch};
+use crate::provenance::{Invalid, SCHEMA_VERSION, TickEventBatch};
+use crate::util::ensure;
 
 const MAX_EVENTS_JSON_BYTES: usize = 1_000_000;
 const MAX_QUERY_BYTES: usize = 16_384;
 const MAX_REPORT_LIMIT: usize = 10_000;
 const SELECTION_BIAS_CAVEAT: &str = "presentation events are selection-biased: they describe retrieved candidates the tier-2 judge cited, not recall or ground-truth relevance; path-level tick totals repeat across pipeline/corpus groups";
 
-/// One `vagus fame --json` element. Stable shape (G9a): without `--all`, `missing` is always false
-/// and never serialized, so the default element is exactly {path, ticks, first_used, last_used}.
-#[derive(Serialize)]
-pub struct FameRow {
-    pub path: String,
-    pub ticks: i64,
-    pub first_used: i64,
-    pub last_used: i64,
-    /// The note has no `files` row (deleted or renamed outside vagus). Only ever true under `--all`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub missing: bool,
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("tick path must not be empty")]
+    EmptyPath,
+    #[error("tick path is too long")]
+    PathTooLong,
+    #[error("tick path must be vault-relative or an absolute path inside the vault: {0:?}")]
+    OutsideVault(String),
+    #[error("tick path must name a Markdown note: {0:?}")]
+    NotMarkdown(String),
+    #[error("tick path must be normalized without `.` or `..`: {0:?}")]
+    NotNormalized(String),
+    #[error("duplicate normalized event path {0:?}")]
+    DuplicateEventPath(String),
+    #[error("nothing to tick: pass note path(s) or --events JSON")]
+    NothingToTick,
+    #[error("--events JSON exceeds {MAX_EVENTS_JSON_BYTES} bytes")]
+    EventsTooLarge,
+    #[error("parsing --events JSON")]
+    ParseEvents(#[source] serde_json::Error),
+    #[error("--query requires --store-query")]
+    QueryWithoutStore,
+    #[error("--store-query requires --query")]
+    StoreWithoutQuery,
+    #[error("--store-query requires --events")]
+    StoreQueryWithoutEvents,
+    #[error("stored query must not be empty")]
+    EmptyQuery,
+    #[error("stored query exceeds {MAX_QUERY_BYTES} bytes")]
+    QueryTooLarge,
+    #[error("ticks --limit must be between 1 and {MAX_REPORT_LIMIT}")]
+    ReportLimit,
+    #[error(transparent)]
+    Provenance(#[from] Invalid),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
+
+type Result<T> = std::result::Result<T, Error>;
 
 /// One `vagus tick --json` element: exactly {path, ticks}, both always present (G9a).
 #[derive(Debug, Serialize)]
@@ -45,22 +77,19 @@ struct TickOut {
 
 fn normalize_tick_path(cfg: &Config, raw: &str) -> Result<String> {
     let rel = vault_rel(cfg, Path::new(raw));
-    ensure!(!rel.is_empty(), "tick path must not be empty");
-    ensure!(rel.len() <= 4096, "tick path is too long");
+    ensure(!rel.is_empty(), Error::EmptyPath)?;
+    ensure(rel.len() <= 4096, Error::PathTooLong)?;
     let path = Path::new(&rel);
-    ensure!(
-        !path.is_absolute(),
-        "tick path must be vault-relative or an absolute path inside the vault: {raw:?}"
-    );
-    ensure!(
+    ensure(!path.is_absolute(), Error::OutsideVault(raw.to_owned()))?;
+    ensure(
         path.extension().and_then(|ext| ext.to_str()) == Some("md"),
-        "tick path must name a Markdown note: {raw:?}"
-    );
+        Error::NotMarkdown(raw.to_owned()),
+    )?;
     for component in path.components() {
-        ensure!(
+        ensure(
             matches!(component, Component::Normal(_)),
-            "tick path must be normalized without `.` or `..`: {raw:?}"
-        );
+            Error::NotNormalized(raw.to_owned()),
+        )?;
     }
     Ok(rel)
 }
@@ -80,10 +109,10 @@ fn prepare_records(
     if let Some(batch) = batch {
         for event in &batch.events {
             let path = normalize_tick_path(cfg, &event.path)?;
-            ensure!(
+            ensure(
                 seen.insert(path.clone()),
-                "duplicate normalized event path {path:?}"
-            );
+                Error::DuplicateEventPath(path.clone()),
+            )?;
             records.push(TickWrite {
                 path,
                 provenance: Some(event.provenance.clone()),
@@ -99,10 +128,7 @@ fn prepare_records(
             });
         }
     }
-    ensure!(
-        !records.is_empty(),
-        "nothing to tick: pass note path(s) or --events JSON"
-    );
+    ensure(!records.is_empty(), Error::NothingToTick)?;
     Ok(records)
 }
 
@@ -152,26 +178,20 @@ pub fn tick(
     json: bool,
 ) -> Result<()> {
     if let Some(raw) = events_json {
-        ensure!(
-            raw.len() <= MAX_EVENTS_JSON_BYTES,
-            "--events JSON exceeds {MAX_EVENTS_JSON_BYTES} bytes"
-        );
+        ensure(raw.len() <= MAX_EVENTS_JSON_BYTES, Error::EventsTooLarge)?;
     }
     let batch: Option<TickEventBatch> = events_json
-        .map(|raw| serde_json::from_str(raw).context("parsing --events JSON"))
+        .map(|raw| serde_json::from_str(raw).map_err(Error::ParseEvents))
         .transpose()?;
 
     let stored_query = match (store_query, query) {
         (false, None) => None,
-        (false, Some(_)) => bail!("--query requires --store-query"),
-        (true, None) => bail!("--store-query requires --query"),
+        (false, Some(_)) => return Err(Error::QueryWithoutStore),
+        (true, None) => return Err(Error::StoreWithoutQuery),
         (true, Some(query)) => {
-            ensure!(batch.is_some(), "--store-query requires --events");
-            ensure!(!query.trim().is_empty(), "stored query must not be empty");
-            ensure!(
-                query.len() <= MAX_QUERY_BYTES,
-                "stored query exceeds {MAX_QUERY_BYTES} bytes"
-            );
+            ensure(batch.is_some(), Error::StoreQueryWithoutEvents)?;
+            ensure(!query.trim().is_empty(), Error::EmptyQuery)?;
+            ensure(query.len() <= MAX_QUERY_BYTES, Error::QueryTooLarge)?;
             Some(query)
         }
     };
@@ -190,17 +210,7 @@ pub fn tick(
 
 pub fn fame(cfg: &Config, limit: usize, all: bool, json: bool) -> Result<()> {
     let db = Db::open(&cfg.db_path())?;
-    let rows: Vec<FameRow> = db
-        .fame(limit, all)?
-        .into_iter()
-        .map(|(path, ticks, first_used, last_used, missing)| FameRow {
-            path,
-            ticks,
-            first_used,
-            last_used,
-            missing,
-        })
-        .collect();
+    let rows = db.fame(limit, all)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -263,10 +273,7 @@ struct RankReport {
 /// Descriptive read path for the local presentation log. It cannot measure unretrieved answers and
 /// never claims calibration; ADR 0024 eval remains the acceptance harness.
 pub fn ticks_report(cfg: &Config, limit: usize, all: bool, json: bool) -> Result<()> {
-    ensure!(
-        (1..=MAX_REPORT_LIMIT).contains(&limit),
-        "ticks --limit must be between 1 and {MAX_REPORT_LIMIT}"
-    );
+    ensure((1..=MAX_REPORT_LIMIT).contains(&limit), Error::ReportLimit)?;
     let db = Db::open(&cfg.db_path())?;
     let rows: Vec<RankRow> = db
         .rank_report(limit, all)?
@@ -436,7 +443,7 @@ mod tests {
 
     #[test]
     fn fame_json_shape_stable() {
-        let row = FameRow {
+        let row = db::FameRow {
             path: "a.md".into(),
             ticks: 7,
             first_used: 1,
@@ -453,7 +460,7 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["first_used", "last_used", "path", "ticks"]);
 
-        let orphan = FameRow {
+        let orphan = db::FameRow {
             path: "gone.md".into(),
             ticks: 1,
             first_used: 1,
@@ -605,7 +612,7 @@ mod tests {
             )
             .unwrap();
         let error = record(&mut db, &cfg, &[], Some(&batch("20-Areas/foo.md")), None).unwrap_err();
-        assert!(error.to_string().contains("injected event failure"));
+        assert!(matches!(error, Error::Db(db::Error::Sqlite(_))), "{error}");
         assert_eq!(db.count("SELECT count(*) FROM ticks").unwrap(), 0);
         assert_eq!(db.count("SELECT count(*) FROM tick_runs").unwrap(), 0);
         assert_eq!(db.count("SELECT count(*) FROM tick_events").unwrap(), 0);

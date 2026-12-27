@@ -7,13 +7,56 @@
 //! provenance, ADR 0021/G25) and survive reindex.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::num::TryFromIntError;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use thiserror::Error;
 
 use crate::chunk::Chunk;
-use crate::provenance::{HitRankProvenance, SearchRunProvenance};
+use crate::path_error::{PathError, at};
+use crate::provenance::{self, HitRankProvenance, SearchRunProvenance};
+use crate::util::ensure;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("opening {}", path.display())]
+    Open {
+        path: PathBuf,
+        source: rusqlite::Error,
+    },
+    #[error("applying schema")]
+    Schema(#[source] rusqlite::Error),
+    #[error("migrating schema")]
+    Migrate(#[source] rusqlite::Error),
+    #[error("tick batch must not be empty")]
+    EmptyBatch,
+    #[error("a provenance run is required exactly when event rows are present")]
+    RunWithoutEvents,
+    #[error("stored query requires a provenance run")]
+    QueryWithoutRun,
+    #[error("duplicate {channel} rank in tick batch")]
+    DuplicateRank { channel: &'static str },
+    #[error("tick path must not be empty")]
+    EmptyPath,
+    #[error("duplicate path in tick batch: {0}")]
+    DuplicatePath(String),
+    #[error("rank exceeds SQLite INTEGER")]
+    RankTooLarge(#[source] TryFromIntError),
+    #[error("rank report limit exceeds SQLite INTEGER")]
+    LimitTooLarge(#[source] TryFromIntError),
+    #[error(transparent)]
+    Provenance(#[from] provenance::Invalid),
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode=WAL;
@@ -129,6 +172,34 @@ pub struct RankReportRow {
     pub missing: bool,
 }
 
+/// One `vagus fame --json` element. Stable shape (G9a): without `--all`, `missing` is always false
+/// and never serialized, so the default element is exactly {path, ticks, first_used, last_used}.
+#[derive(Serialize)]
+pub struct FameRow {
+    pub path: String,
+    pub ticks: i64,
+    pub first_used: i64,
+    pub last_used: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+}
+
+pub struct StoredChunk {
+    pub chunk: Chunk,
+    pub embedding: Option<Vec<f32>>,
+}
+
+pub struct ChunkText {
+    pub path: String,
+    pub heading: String,
+    pub body: String,
+}
+
+pub struct WindowChunk {
+    pub id: String,
+    pub body: String,
+}
+
 #[derive(Default)]
 struct RankGroup {
     fusion: Vec<i64>,
@@ -178,12 +249,14 @@ fn chunk_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Chunk> {
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(at("creating", &parent))?;
         }
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.execute_batch(SCHEMA).context("applying schema")?;
-        Self::migrate(&conn).context("migrating schema")?;
+        let conn = Connection::open(path).map_err(|source| Error::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        conn.execute_batch(SCHEMA).map_err(Error::Schema)?;
+        Self::migrate(&conn).map_err(Error::Migrate)?;
         Ok(Self { conn })
     }
 
@@ -191,7 +264,7 @@ impl Db {
     /// clears *rows* (G4 auto-reindex) but never alters the table shape, so a pre-existing `chunks`
     /// table needs its new columns added here. `CREATE TABLE IF NOT EXISTS` covers fresh DBs.
     /// (ADR 0017: `created_at` + `source` filters; ADR 0028: kind-separated producer metadata.)
-    fn migrate(conn: &Connection) -> Result<()> {
+    fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         let have: std::collections::HashSet<String> = conn
             .prepare("PRAGMA table_info(chunks)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -229,7 +302,7 @@ impl Db {
     /// One-time backfill of `vec_key` for rows that predate the column (G2-derived, no re-embed). New
     /// chunks get their key at insert time in `replace_chunks`, so after the first pass this is a fast
     /// indexed no-op. Guarded by a `LIMIT 1` probe so a normal open never scans the whole table.
-    fn backfill_vec_keys(conn: &Connection) -> Result<()> {
+    fn backfill_vec_keys(conn: &Connection) -> rusqlite::Result<()> {
         let pending: bool = conn
             .query_row(
                 "SELECT 1 FROM chunks WHERE vec_key IS NULL LIMIT 1",
@@ -265,7 +338,7 @@ impl Db {
             .query_row("SELECT v FROM meta WHERE k=?1", params![k], |r| {
                 r.get::<_, String>(0)
             })
-            .ok();
+            .optional()?;
         Ok(v)
     }
 
@@ -388,19 +461,18 @@ impl Db {
 
     // --- chunks -------------------------------------------------------------
 
-    /// (path, heading_path, body) for a chunk id, if present.
-    pub fn chunk_row(&self, id: &str) -> Result<Option<(String, String, String)>> {
+    pub fn chunk_row(&self, id: &str) -> Result<Option<ChunkText>> {
         let row = self
             .conn
             .query_row(
                 "SELECT path, heading_path, body FROM chunks WHERE id=?1",
                 params![id],
                 |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
+                    Ok(ChunkText {
+                        path: r.get(0)?,
+                        heading: r.get(1)?,
+                        body: r.get(2)?,
+                    })
                 },
             )
             .optional()?;
@@ -429,23 +501,22 @@ impl Db {
         path: &str,
         center_id: &str,
         radius: usize,
-    ) -> Result<Vec<(usize, String, String)>> {
+    ) -> Result<Vec<WindowChunk>> {
         let mut stmt = self.conn.prepare(
             "WITH center(ord,kind) AS (
                  SELECT ord,kind FROM chunks WHERE path=?1 AND id=?2
              )
-             SELECT c.ord, c.id, c.body
+             SELECT c.id, c.body
              FROM chunks c, center
              WHERE c.path=?1 AND c.kind=center.kind
                AND c.ord BETWEEN center.ord - ?3 AND center.ord + ?3
              ORDER BY c.ord",
         )?;
         let rows = stmt.query_map(params![path, center_id, radius as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as usize,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
+            Ok(WindowChunk {
+                id: r.get(0)?,
+                body: r.get(1)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -481,17 +552,17 @@ impl Db {
 
     /// A file's stored chunks with their embeddings (`None` while NULL), in note order. The reuse
     /// check compares these against a fresh chunking before trusting the vectors (ADR 0029).
-    #[allow(clippy::type_complexity)]
-    pub fn chunk_rows_with_embeddings(&self, path: &str) -> Result<Vec<(Chunk, Option<Vec<f32>>)>> {
+    pub fn chunk_rows_with_embeddings(&self, path: &str) -> Result<Vec<StoredChunk>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ord, kind, heading_path, body, embedding FROM chunks WHERE path=?1 ORDER BY ord",
         )?;
         let rows = stmt.query_map(params![path], |r| {
-            Ok((
-                chunk_from_row(r)?,
-                r.get::<_, Option<Vec<u8>>>(5)?
+            Ok(StoredChunk {
+                chunk: chunk_from_row(r)?,
+                embedding: r
+                    .get::<_, Option<Vec<u8>>>(5)?
                     .map(|bytes| f32_blob(&bytes)),
-            ))
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -646,19 +717,13 @@ impl Db {
         run: Option<&SearchRunProvenance>,
         query: Option<&str>,
     ) -> Result<Vec<i64>> {
-        ensure!(!records.is_empty(), "tick batch must not be empty");
+        ensure(!records.is_empty(), Error::EmptyBatch)?;
         let event_count = records
             .iter()
             .filter(|record| record.provenance.is_some())
             .count();
-        ensure!(
-            run.is_some() == (event_count > 0),
-            "a provenance run is required exactly when event rows are present"
-        );
-        ensure!(
-            query.is_none() || run.is_some(),
-            "stored query requires a provenance run"
-        );
+        ensure(run.is_some() == (event_count > 0), Error::RunWithoutEvents)?;
+        ensure(query.is_none() || run.is_some(), Error::QueryWithoutRun)?;
         let mut paths = HashSet::new();
         let mut fusion_ranks = HashSet::new();
         let mut bm25_ranks = HashSet::new();
@@ -670,34 +735,32 @@ impl Db {
             for record in records {
                 if let Some(provenance) = &record.provenance {
                     provenance.validate_for_path(run, &record.path)?;
-                    ensure!(
+                    ensure(
                         fusion_ranks.insert(provenance.fusion_rank),
-                        "duplicate fusion rank in tick batch"
-                    );
-                    for (name, rank, ranks) in [
+                        Error::DuplicateRank { channel: "fusion" },
+                    )?;
+                    for (channel, rank, ranks) in [
                         ("BM25", provenance.bm25_rank, &mut bm25_ranks),
                         ("cosine", provenance.cosine_rank, &mut cosine_ranks),
                         ("rerank", provenance.rerank_rank, &mut rerank_ranks),
                     ] {
-                        ensure!(
+                        ensure(
                             rank.is_none_or(|rank| ranks.insert(rank)),
-                            "duplicate {name} rank in tick batch"
-                        );
+                            Error::DuplicateRank { channel },
+                        )?;
                     }
-                    ensure!(
+                    ensure(
                         final_ranks.insert(provenance.final_rank),
-                        "duplicate final rank in tick batch"
-                    );
+                        Error::DuplicateRank { channel: "final" },
+                    )?;
                 }
             }
         }
         for record in records {
-            ensure!(!record.path.is_empty(), "tick path must not be empty");
-            ensure!(
-                paths.insert(record.path.as_str()),
-                "duplicate path in tick batch: {}",
-                record.path
-            );
+            ensure(!record.path.is_empty(), Error::EmptyPath)?;
+            if !paths.insert(record.path.as_str()) {
+                return Err(Error::DuplicatePath(record.path.clone()));
+            }
         }
 
         let provenance_json = run.map(serde_json::to_string).transpose()?;
@@ -725,9 +788,9 @@ impl Db {
             )?;
             counts.push(count);
             if let Some(provenance) = &record.provenance {
-                let run_id = run_id.expect("validated provenance run");
+                let run_id = run_id.ok_or(Error::RunWithoutEvents)?;
                 let rank = |value: usize| -> Result<i64> {
-                    i64::try_from(value).context("rank exceeds SQLite INTEGER")
+                    i64::try_from(value).map_err(Error::RankTooLarge)
                 };
                 tx.execute(
                     "INSERT INTO tick_events(
@@ -780,7 +843,7 @@ impl Db {
     /// cap/context, binary, or corpus generations into one median. The note limit follows `fame` and
     /// counts distinct counter rows; a note may emit several grouped rows.
     pub fn rank_report(&self, limit: usize, include_missing: bool) -> Result<Vec<RankReportRow>> {
-        let limit = i64::try_from(limit).context("rank report limit exceeds SQLite INTEGER")?;
+        let limit = i64::try_from(limit).map_err(Error::LimitTooLarge)?;
         // Hold one read transaction so a concurrent atomic tick cannot split counters/events across
         // different snapshots in the report.
         let tx = self.conn.unchecked_transaction()?;
@@ -896,12 +959,7 @@ impl Db {
 
     /// Most-ticked notes as (path, count, first_used, last_used, missing). `missing` = no `files`
     /// row (deleted or renamed outside vagus); such orphans are hidden unless `include_missing`.
-    #[allow(clippy::type_complexity)]
-    pub fn fame(
-        &self,
-        limit: usize,
-        include_missing: bool,
-    ) -> Result<Vec<(String, i64, i64, i64, bool)>> {
+    pub fn fame(&self, limit: usize, include_missing: bool) -> Result<Vec<FameRow>> {
         let sql = format!(
             "SELECT t.path, t.count, t.first_used, t.last_used, (f.path IS NULL)
              FROM ticks t LEFT JOIN files f ON f.path = t.path
@@ -915,7 +973,13 @@ impl Db {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok(FameRow {
+                path: r.get(0)?,
+                ticks: r.get(1)?,
+                first_used: r.get(2)?,
+                last_used: r.get(3)?,
+                missing: r.get(4)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1010,33 +1074,23 @@ mod tests {
         }
         db.replace_chunks(path, &chunks, None, None).unwrap();
 
+        let bodies = |window: &[WindowChunk]| -> Vec<String> {
+            window.iter().map(|chunk| chunk.body.clone()).collect()
+        };
         let rows = db.chunk_window(path, &chunks[3].id, 2).unwrap();
         assert_eq!(
-            rows.iter().map(|(ord, _, _)| *ord).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5]
+            bodies(&rows),
+            ["body 1", "body 2", "body 3", "body 4", "body 5"]
         );
-        assert_eq!(rows[2].1, chunks[3].id);
-        assert_eq!(rows[2].2, "body 3");
+        assert_eq!(rows[2].id, chunks[3].id);
         let edge = db.chunk_window(path, &chunks[0].id, 2).unwrap();
-        assert_eq!(
-            edge.iter().map(|(ord, _, _)| *ord).collect::<Vec<_>>(),
-            [0, 1, 2]
-        );
+        assert_eq!(bodies(&edge), ["body 0", "body 1", "body 2"]);
         // The adjacent producer metadata cannot displace content context, and metadata gets only
         // metadata neighbors when it is itself the matched center (ADR 0028).
         let content_edge = db.chunk_window(path, &chunks[5].id, 2).unwrap();
-        assert_eq!(
-            content_edge
-                .iter()
-                .map(|(ord, _, _)| *ord)
-                .collect::<Vec<_>>(),
-            [3, 4, 5]
-        );
+        assert_eq!(bodies(&content_edge), ["body 3", "body 4", "body 5"]);
         let metadata = db.chunk_window(path, &chunks[6].id, 2).unwrap();
-        assert_eq!(
-            metadata.iter().map(|(ord, _, _)| *ord).collect::<Vec<_>>(),
-            [6, 7]
-        );
+        assert_eq!(bodies(&metadata), ["metadata 6", "metadata 7"]);
         assert!(db.chunk_window(path, "missing", 2).unwrap().is_empty());
     }
 
@@ -1087,8 +1141,8 @@ mod tests {
         assert_eq!(db.count("SELECT count(*) FROM chunks").unwrap(), 0);
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, "20-Areas/foo.md");
-        assert_eq!(rows[0].1, 2, "tick count intact after clear_all");
+        assert_eq!(rows[0].path, "20-Areas/foo.md");
+        assert_eq!(rows[0].ticks, 2, "tick count intact after clear_all");
     }
 
     #[test]
@@ -1121,18 +1175,18 @@ mod tests {
 
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1, "old row gone");
-        let (path, count, first, last, _) = rows[0].clone();
-        assert_eq!(path, "30-Resources/a.md");
-        assert_eq!(count, 4);
-        assert_eq!(first, 100, "merged first_used = MIN");
-        assert_eq!(last, 200, "merged last_used = MAX");
+        let merged = &rows[0];
+        assert_eq!(merged.path, "30-Resources/a.md");
+        assert_eq!(merged.ticks, 4);
+        assert_eq!(merged.first_used, 100, "merged first_used = MIN");
+        assert_eq!(merged.last_used, 200, "merged last_used = MAX");
 
         // Renaming an unticked path is a no-op that leaves the destination untouched.
         db.tick_rename("00-Inbox/unticked.md", "30-Resources/a.md")
             .unwrap();
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, 4);
+        assert_eq!(rows[0].ticks, 4);
     }
 
     #[test]
@@ -1147,8 +1201,8 @@ mod tests {
 
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, "20-Areas/a.md");
-        assert_eq!(rows[0].1, 3, "count neither doubled nor deleted");
+        assert_eq!(rows[0].path, "20-Areas/a.md");
+        assert_eq!(rows[0].ticks, 3, "count neither doubled nor deleted");
     }
 
     #[test]
@@ -1173,18 +1227,18 @@ mod tests {
 
         let visible = db.fame(10, false).unwrap();
         assert!(
-            visible.iter().all(|r| r.0 != "gone.md"),
+            visible.iter().all(|r| r.path != "gone.md"),
             "orphan hidden by default"
         );
 
         let all = db.fame(10, true).unwrap();
         // count DESC, then last_used DESC: b (3,30), gone (3,20), a (3,10).
         assert_eq!(
-            all.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            all.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
             ["b.md", "gone.md", "a.md"]
         );
-        let gone = all.iter().find(|r| r.0 == "gone.md").unwrap();
-        assert!(gone.4, "orphan carries missing=true");
-        assert!(!all.iter().find(|r| r.0 == "a.md").unwrap().4);
+        let gone = all.iter().find(|r| r.path == "gone.md").unwrap();
+        assert!(gone.missing, "orphan carries missing=true");
+        assert!(!all.iter().find(|r| r.path == "a.md").unwrap().missing);
     }
 }

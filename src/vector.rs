@@ -15,14 +15,34 @@
 //! **Metric:** vectors are L2-normalized at insert (G7), so inner product == cosine. usearch's `IP`
 //! distance is `1 - dot`, hence `cosine = 1.0 - distance`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use thiserror::Error;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 use crate::config::{Config, EMBED_DIMS};
-use crate::db::Db;
+use crate::db::{self, Db};
 use crate::util::key_for;
+
+type Cause = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("usearch: {action}")]
+    Index { action: &'static str, source: Cause },
+    #[error("usearch: {action} {}", path.display())]
+    File {
+        action: &'static str,
+        path: PathBuf,
+        source: Cause,
+    },
+    #[error(transparent)]
+    Usearch(Cause),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 /// HNSW build parameters, sized for up to ~1M vectors (ADR 0019). `F32` quantization keeps full
 /// precision (no recall loss); the f32 BLOBs stay authoritative regardless of this.
@@ -46,10 +66,6 @@ pub trait VectorIndex {
     /// Stable diagnostic name used by the eval report; never affects ranking.
     fn backend_name(&self) -> &'static str;
     fn len(&self) -> usize;
-    #[allow(dead_code)] // paired with `len` (clippy::len_without_is_empty); handy for callers/tests
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 fn options(dims: usize) -> IndexOptions {
@@ -77,20 +93,34 @@ pub struct UsearchIndex {
 impl UsearchIndex {
     /// Open an existing sidecar read-only via mmap (`view`) — instant cold-start for querying.
     pub fn view(path: &Path, dims: usize) -> Result<Self> {
-        let index = Index::new(&options(dims)).context("usearch: create index")?;
+        let index = Index::new(&options(dims)).map_err(|source| Error::Index {
+            action: "create index",
+            source: Box::new(source),
+        })?;
         index
             .view(&path.to_string_lossy())
-            .with_context(|| format!("usearch: view {}", path.display()))?;
+            .map_err(|source| Error::File {
+                action: "view",
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            })?;
         Ok(Self { index })
     }
 
     /// Open for mutation: load an existing sidecar fully into RAM if present, else start empty.
     pub fn open_writable(path: &Path, dims: usize) -> Result<Self> {
-        let index = Index::new(&options(dims)).context("usearch: create index")?;
+        let index = Index::new(&options(dims)).map_err(|source| Error::Index {
+            action: "create index",
+            source: Box::new(source),
+        })?;
         if path.exists() {
             index
                 .load(&path.to_string_lossy())
-                .with_context(|| format!("usearch: load {}", path.display()))?;
+                .map_err(|source| Error::File {
+                    action: "load",
+                    path: path.to_path_buf(),
+                    source: Box::new(source),
+                })?;
         }
         Ok(Self { index })
     }
@@ -99,11 +129,18 @@ impl UsearchIndex {
     /// path: keys are derived from chunk ids, so this is a pure repack of the authoritative vectors.
     pub fn rebuild_from_db(db: &Db, dims: usize) -> Result<Self> {
         let all = db.all_embeddings()?;
-        let index = Index::new(&options(dims)).context("usearch: create index")?;
-        index.reserve(all.len().max(1))?;
+        let index = Index::new(&options(dims)).map_err(|source| Error::Index {
+            action: "create index",
+            source: Box::new(source),
+        })?;
+        index
+            .reserve(all.len().max(1))
+            .map_err(|source| Error::Usearch(Box::new(source)))?;
         for (id, vec) in &all {
             if vec.len() == dims {
-                index.add(key_for(id), vec)?;
+                index
+                    .add(key_for(id), vec)
+                    .map_err(|source| Error::Usearch(Box::new(source)))?;
             }
         }
         Ok(Self { index })
@@ -113,27 +150,39 @@ impl UsearchIndex {
     fn ensure_capacity(&self, additional: usize) -> Result<()> {
         let needed = self.index.size() + additional;
         if needed > self.index.capacity() {
-            self.index.reserve(needed.next_power_of_two().max(1024))?;
+            self.index
+                .reserve(needed.next_power_of_two().max(1024))
+                .map_err(|source| Error::Usearch(Box::new(source)))?;
         }
         Ok(())
     }
 
     pub fn add(&self, key: u64, vec: &[f32]) -> Result<()> {
         self.ensure_capacity(1)?;
-        self.index.add(key, vec).context("usearch: add")?;
+        self.index.add(key, vec).map_err(|source| Error::Index {
+            action: "add",
+            source: Box::new(source),
+        })?;
         Ok(())
     }
 
     /// Remove a key if present. usearch returns the count removed; an absent key (count 0) is fine.
     pub fn remove(&self, key: u64) -> Result<()> {
-        self.index.remove(key).context("usearch: remove")?;
+        self.index.remove(key).map_err(|source| Error::Index {
+            action: "remove",
+            source: Box::new(source),
+        })?;
         Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.index
             .save(&path.to_string_lossy())
-            .with_context(|| format!("usearch: save {}", path.display()))?;
+            .map_err(|source| Error::File {
+                action: "save",
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            })?;
         Ok(())
     }
 }
@@ -143,7 +192,10 @@ impl VectorIndex for UsearchIndex {
         if self.index.size() == 0 || k == 0 {
             return Ok(Vec::new());
         }
-        let m = self.index.search(query, k).context("usearch: search")?;
+        let m = self.index.search(query, k).map_err(|source| Error::Index {
+            action: "search",
+            source: Box::new(source),
+        })?;
         let mut hits: Vec<(u64, f32)> = m
             .keys
             .into_iter()
@@ -240,7 +292,7 @@ pub fn open_for_search(cfg: &Config, db: &Db, exact: bool) -> Result<Box<dyn Vec
     if !use_exact_scan(embedded, exact) && path.exists() {
         match UsearchIndex::view(&path, EMBED_DIMS) {
             Ok(idx) => return Ok(Box::new(idx)),
-            Err(_) => { /* fall through to the exact backend */ }
+            Err(error) => eprintln!("vagus: scanning every vector: {error}"),
         }
     }
     Ok(Box::new(BruteForceIndex::load(db, EMBED_DIMS)?))

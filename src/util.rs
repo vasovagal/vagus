@@ -1,24 +1,51 @@
 //! Small shared helpers.
 
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter, Write as _};
-use std::io::Read as _;
+use std::fmt::{Display, Formatter};
+use std::io::{self, Read as _};
+use std::num::ParseIntError;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum FingerprintError {
+    #[error("resolving current executable for provenance")]
+    Locate(#[source] io::Error),
+    #[error("opening executable {} for provenance", path.display())]
+    Open { path: PathBuf, source: io::Error },
+    #[error("hashing executable {}", path.display())]
+    Read { path: PathBuf, source: io::Error },
+}
+
+#[derive(Debug, Error)]
+pub enum DurationError {
+    #[error("empty duration ({DURATION_HELP})")]
+    Empty,
+    #[error("invalid duration {spec:?} ({DURATION_HELP})")]
+    Invalid { spec: String },
+    #[error("duration too large: {spec:?}")]
+    AmountTooLarge { spec: String, source: ParseIntError },
+    #[error("duration too large: {spec:?}")]
+    TooLarge { spec: String },
+}
+
+pub fn ensure<E>(ok: bool, refusal: E) -> Result<(), E> {
+    if ok { Ok(()) } else { Err(refusal) }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 /// Lowercase hex of the SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut s = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
+    hex(&Sha256::digest(bytes))
 }
 
 /// Stable corpus identity over sorted `(vault-relative path, note-content hash)` pairs. Shared by
@@ -39,33 +66,27 @@ pub fn corpus_fingerprint(files: &HashMap<String, (f64, String)>) -> String {
 
 /// SHA-256 of the running executable, cached process-wide. Provenance must distinguish two
 /// unreleased builds that share the same semantic version but implement different ranking code.
-pub fn executable_fingerprint() -> Result<String> {
+pub fn executable_fingerprint() -> Result<String, FingerprintError> {
     static HASH: OnceLock<String> = OnceLock::new();
     if let Some(hash) = HASH.get() {
         return Ok(hash.clone());
     }
-    let executable =
-        std::env::current_exe().context("resolving current executable for provenance")?;
-    let mut file = std::fs::File::open(&executable)
-        .with_context(|| format!("opening executable {} for provenance", executable.display()))?;
+    let path = std::env::current_exe().map_err(FingerprintError::Locate)?;
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(source) => return Err(FingerprintError::Open { path, source }),
+    };
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let read = file
-            .read(&mut buffer)
-            .with_context(|| format!("hashing executable {}", executable.display()))?;
-        if read == 0 {
-            break;
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(source) => return Err(FingerprintError::Read { path, source }),
         }
-        hasher.update(&buffer[..read]);
     }
     let digest = hasher.finalize();
-    let mut hash = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(hash, "{byte:02x}");
-    }
-    let _ = HASH.set(hash.clone());
-    Ok(hash)
+    Ok(HASH.get_or_init(|| hex(&digest)).clone())
 }
 
 /// Seconds since the Unix epoch (for `indexed_at`).
@@ -89,10 +110,10 @@ const DURATION_HELP: &str =
 ///
 /// `m` deliberately means a 30-day month (not minutes) and `y` means 365 days; minutes remain
 /// available as `min`. Units are case-insensitive, and a bare integer means days (`7` == `7d`).
-pub fn parse_duration(input: &str) -> anyhow::Result<i64> {
+pub fn parse_duration(input: &str) -> Result<i64, DurationError> {
     let spec = input.trim();
     if spec.is_empty() {
-        anyhow::bail!("empty duration ({DURATION_HELP})");
+        return Err(DurationError::Empty);
     }
 
     // Split only on ASCII digits. Besides rejecting signs, decimals, and embedded whitespace, this
@@ -102,12 +123,18 @@ pub fn parse_duration(input: &str) -> anyhow::Result<i64> {
         .find_map(|(index, c)| (!c.is_ascii_digit()).then_some(index))
         .unwrap_or(spec.len());
     let (number, unit) = spec.split_at(unit_start);
+    let invalid = || DurationError::Invalid {
+        spec: spec.to_owned(),
+    };
     if number.is_empty() {
-        anyhow::bail!("invalid duration {spec:?} ({DURATION_HELP})");
+        return Err(invalid());
     }
     let amount: i64 = number
         .parse()
-        .map_err(|_| anyhow::anyhow!("duration too large: {spec:?}"))?;
+        .map_err(|source| DurationError::AmountTooLarge {
+            spec: spec.to_owned(),
+            source,
+        })?;
     let unit_secs = match unit.to_ascii_lowercase().as_str() {
         "" | "d" => DAY_SECS,
         "s" => 1,
@@ -116,11 +143,13 @@ pub fn parse_duration(input: &str) -> anyhow::Result<i64> {
         "w" => WEEK_SECS,
         "m" => MONTH_SECS,
         "y" => YEAR_SECS,
-        _ => anyhow::bail!("invalid duration {spec:?} ({DURATION_HELP})"),
+        _ => return Err(invalid()),
     };
     amount
         .checked_mul(unit_secs)
-        .ok_or_else(|| anyhow::anyhow!("duration too large: {spec:?}"))
+        .ok_or_else(|| DurationError::TooLarge {
+            spec: spec.to_owned(),
+        })
 }
 
 /// A validated relative duration accepted by every applicable `--since` flag. Parsing this type in
@@ -149,11 +178,11 @@ impl SinceDuration {
 }
 
 impl FromStr for SinceDuration {
-    type Err = String;
+    type Err = DurationError;
 
-    fn from_str(input: &str) -> std::result::Result<Self, Self::Err> {
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
         let spec = input.trim();
-        let seconds = parse_duration(spec).map_err(|error| error.to_string())?;
+        let seconds = parse_duration(spec)?;
         Ok(Self {
             spec: spec.to_owned(),
             seconds,
@@ -274,7 +303,9 @@ pub mod testdir {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("removing {}: {error}", self.0.display());
+            }
         }
     }
 }

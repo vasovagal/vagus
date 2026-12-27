@@ -8,10 +8,17 @@
 
 use std::path::Path;
 
-use anyhow::Result;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 
+use thiserror::Error;
+
 use crate::config::{EMBED_DIMS, EMBED_MODEL};
+
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct Error(Box<dyn std::error::Error + Send + Sync>);
+
+type Result<T> = std::result::Result<T, Error>;
 
 /// EmbeddingGemma's retrieval-query prompt (the model was trained with task-typed prefixes). Query
 /// vectors are computed per search and never stored, so this is not part of [`DocRecipe`]: changing
@@ -87,7 +94,7 @@ impl Embedder {
             .with_cache_dir(cache_dir.to_path_buf())
             .with_max_length(DOC_RECIPE.max_length)
             .with_show_download_progress(true);
-        let model = TextEmbedding::try_new(opts)?;
+        let model = TextEmbedding::try_new(opts).map_err(|e| Error(e.into()))?;
         Ok(Self { model })
     }
 
@@ -99,7 +106,10 @@ impl Embedder {
             ..
         } = DOC_RECIPE;
         let prefixed: Vec<String> = texts.into_iter().map(|t| format!("{prefix}{t}")).collect();
-        let mut out = self.model.embed(prefixed, None)?;
+        let mut out = self
+            .model
+            .embed(prefixed, None)
+            .map_err(|e| Error(e.into()))?;
         if l2_normalize {
             for v in out.iter_mut() {
                 normalize(v);
@@ -111,8 +121,13 @@ impl Embedder {
     /// Embed a query with the retrieval prefix, L2-normalized.
     pub fn embed_query(&mut self, text: &str) -> Result<Vec<f32>> {
         let q = format!("{GEMMA_QUERY_PREFIX}{text}");
-        let mut out = self.model.embed(vec![q], None)?;
-        let mut v = out.pop().unwrap_or_default();
+        let mut out = self
+            .model
+            .embed(vec![q], None)
+            .map_err(|e| Error(e.into()))?;
+        let mut v = out
+            .pop()
+            .ok_or_else(|| Error("the model returned no embedding".into()))?;
         normalize(&mut v);
         Ok(v)
     }

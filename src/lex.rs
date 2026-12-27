@@ -6,29 +6,57 @@
 //! off one hash-diff (G5).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use tantivy::TantivyError;
 use tantivy::collector::TopDocs;
+use tantivy::directory::error::OpenDirectoryError;
 use tantivy::query::QueryParser;
 use tantivy::schema::{
     Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
 use tantivy::{DocAddress, Index, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
+use thiserror::Error;
+
 use crate::chunk::Chunk;
+use crate::path_error::{PathError, at};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("opening tantivy dir {}", path.display())]
+    OpenDir {
+        path: PathBuf,
+        source: OpenDirectoryError,
+    },
+    #[error("open_or_create tantivy index")]
+    OpenIndex(#[source] TantivyError),
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(transparent)]
+    Tantivy(#[from] TantivyError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 const WRITER_HEAP: usize = 50_000_000;
 
-pub struct Lex {
-    index: Index,
+struct Fields {
     path: Field,
     chunk_id: Field,
     heading: Field,
     body: Field,
 }
 
-fn schema() -> (Schema, Field, Field, Field, Field) {
+pub struct Lex {
+    index: Index,
+    fields: Fields,
+}
+
+fn schema() -> (Schema, Fields) {
     let mut b = Schema::builder();
     // `path`: exact single-token string, indexed so we can delete-by-term.
     let path = b.add_text_field("path", STRING);
@@ -42,23 +70,28 @@ fn schema() -> (Schema, Field, Field, Field, Field) {
     let heading = b.add_text_field("heading", text_opts.clone());
     let body = b.add_text_field("body", text_opts);
     let schema = b.build();
-    (schema, path, chunk_id, heading, body)
-}
-
-impl Lex {
-    pub fn open(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let (schema, path, chunk_id, heading, body) = schema();
-        let mmap = tantivy::directory::MmapDirectory::open(dir)
-            .with_context(|| format!("opening tantivy dir {}", dir.display()))?;
-        let index = Index::open_or_create(mmap, schema).context("open_or_create tantivy index")?;
-        Ok(Self {
-            index,
+    (
+        schema,
+        Fields {
             path,
             chunk_id,
             heading,
             body,
-        })
+        },
+    )
+}
+
+impl Lex {
+    pub fn open(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir).map_err(at("creating", &dir))?;
+        let (schema, fields) = schema();
+        let mmap =
+            tantivy::directory::MmapDirectory::open(dir).map_err(|source| Error::OpenDir {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        let index = Index::open_or_create(mmap, schema).map_err(Error::OpenIndex)?;
+        Ok(Self { index, fields })
     }
 
     pub fn writer(&self) -> Result<IndexWriter> {
@@ -67,18 +100,18 @@ impl Lex {
 
     /// Delete a file's existing docs (by exact path term).
     pub fn delete_file(&self, writer: &IndexWriter, path: &str) {
-        writer.delete_term(Term::from_field_text(self.path, path));
+        writer.delete_term(Term::from_field_text(self.fields.path, path));
     }
 
     /// Delete-then-add a file's chunks. Caller commits once after a batch.
     pub fn replace_file(&self, writer: &IndexWriter, path: &str, chunks: &[Chunk]) -> Result<()> {
-        writer.delete_term(Term::from_field_text(self.path, path));
+        writer.delete_term(Term::from_field_text(self.fields.path, path));
         for c in chunks {
             writer.add_document(doc!(
-                self.path => path,
-                self.chunk_id => c.id.as_str(),
-                self.heading => c.heading_path.as_str(),
-                self.body => c.body.as_str(),
+                self.fields.path => path,
+                self.fields.chunk_id => c.id.as_str(),
+                self.fields.heading => c.heading_path.as_str(),
+                self.fields.body => c.body.as_str(),
             ))?;
         }
         Ok(())
@@ -90,7 +123,8 @@ impl Lex {
         let searcher = reader.searcher();
         // OR-by-default (QueryParser default): better recall; BM25 ranks, and RRF fuses with the
         // semantic side. The fallback below only handles parse errors from query punctuation.
-        let parser = QueryParser::for_index(&self.index, vec![self.body, self.heading]);
+        let parser =
+            QueryParser::for_index(&self.index, vec![self.fields.body, self.fields.heading]);
 
         let parsed = match parser.parse_query(query) {
             Ok(q) => q,
@@ -100,7 +134,10 @@ impl Lex {
                     .chars()
                     .map(|c| if c.is_alphanumeric() { c } else { ' ' })
                     .collect();
-                let or_parser = QueryParser::for_index(&self.index, vec![self.body, self.heading]);
+                let or_parser = QueryParser::for_index(
+                    &self.index,
+                    vec![self.fields.body, self.fields.heading],
+                );
                 match or_parser.parse_query(safe.trim()) {
                     Ok(q) => q,
                     Err(_) => return Ok(vec![]),
@@ -116,7 +153,7 @@ impl Lex {
         let mut out = Vec::with_capacity(hits.len());
         for (score, addr) in hits {
             let doc: TantivyDocument = searcher.doc(addr)?;
-            if let Some(id) = doc.get_first(self.chunk_id).and_then(|v| v.as_str()) {
+            if let Some(id) = doc.get_first(self.fields.chunk_id).and_then(|v| v.as_str()) {
                 out.push((id.to_string(), score));
             }
         }
@@ -146,7 +183,7 @@ impl Lex {
         let searcher = reader.searcher();
         let mut counts: HashMap<String, u64> = HashMap::new();
         for segment in searcher.segment_readers() {
-            let inverted = segment.inverted_index(self.path)?;
+            let inverted = segment.inverted_index(self.fields.path)?;
             let mut terms = inverted.terms().stream()?;
             while terms.advance() {
                 let postings = inverted

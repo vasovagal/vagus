@@ -7,16 +7,90 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-use crate::util::sha256_hex;
+use crate::util::{ensure, sha256_hex};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_EVENTS_PER_TICK: usize = 100;
 pub const MAX_PROVENANCE_LIMIT: usize = 1_000;
 pub const RESULT_POLICY: &str = "note_level_post_rerank_scope_truncate_v1";
 pub const FUSION_CANDIDATE_POOL: &str = "bm25_cosine_union";
+
+#[derive(Debug, Error)]
+pub enum Invalid {
+    #[error("unsupported tick provenance schema {found} (expected {SCHEMA_VERSION})")]
+    Schema { found: u32 },
+    #[error("invalid {field}")]
+    Digest { field: &'static str },
+    #[error("{field} must contain 1..=256 bytes")]
+    Length { field: &'static str },
+    #[error("pipeline_id does not match the supplied run configuration")]
+    PipelineId,
+    #[error("tick provenance embed/chunk identity does not match this binary")]
+    IndexIdentity,
+    #[error("embedded_chunks exceeds indexed_chunks")]
+    EmbeddedChunks,
+    #[error("limit must be between 1 and {MAX_PROVENANCE_LIMIT}")]
+    Limit,
+    #[error("fusion_limit does not match the fixed note-level pool policy")]
+    FusionLimit,
+    #[error("fusion_limit is too large for source-depth arithmetic")]
+    FusionLimitTooLarge,
+    #[error("source_limit does not match the fixed hybrid candidate policy")]
+    SourceLimit,
+    #[error("candidate_pool exceeds the requested/indexed pool")]
+    CandidatePool,
+    #[error("returned exceeds limit or candidate pool")]
+    Returned,
+    #[error("returned + scope_elided exceeds limit")]
+    ScopeElided,
+    #[error("an empty candidate pool must have zero cap and results")]
+    EmptyPool,
+    #[error("rerank_cap must be within the candidate pool")]
+    RerankCapOutsidePool,
+    #[error("rerank_cap does not match the fixed capped-prefix policy")]
+    RerankCap,
+    #[error("index refresh cannot succeed when it was not requested")]
+    UnrequestedRefresh,
+    #[error("tick provenance schema 1 does not support metadata-filtered runs")]
+    MetadataFilters,
+    #[error("tick provenance requires {what}")]
+    Requires { what: &'static str },
+    #[error("unexpected {what}")]
+    Unexpected { what: &'static str },
+    #[error("unsupported {what} {value:?}")]
+    Unsupported { what: &'static str, value: String },
+    #[error("fusion_rank {rank} is outside candidate pool 1..={pool}")]
+    FusionRank { rank: usize, pool: usize },
+    #[error("{field} must be within the requested source depth")]
+    SourceRank { field: &'static str },
+    #[error("final_rank {rank} is outside returned results 1..={returned}")]
+    FinalRank { rank: usize, returned: usize },
+    #[error("scored event came from beyond the rerank cap")]
+    ScoredBeyondCap,
+    #[error("scored event requires a rerank_rank within the cap")]
+    ScoredWithoutRank,
+    #[error("unscored event came from inside the rerank cap")]
+    UnscoredInsideCap,
+    #[error("unscored event cannot have rerank_rank")]
+    UnscoredWithRank,
+    #[error("event_id does not bind these ranks to path {path:?} and the supplied run")]
+    EventId { path: String },
+    #[error("events must contain 1..={MAX_EVENTS_PER_TICK} presented notes")]
+    EventCount,
+    #[error("more events than returned search hits")]
+    MoreEventsThanHits,
+    #[error("duplicate event path {path:?}")]
+    DuplicatePath { path: String },
+    #[error("duplicate {field}")]
+    DuplicateRank { field: &'static str },
+    #[error("duplicate fusion_rank {rank}")]
+    DuplicateFusionRank { rank: usize },
+    #[error("duplicate final_rank {rank}")]
+    DuplicateFinalRank { rank: usize },
+}
 
 /// Shared identity/context for one explicitly instrumented search invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,21 +190,42 @@ impl SearchRunProvenance {
         self.pipeline_id = self.expected_pipeline_id();
     }
 
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
+    pub fn validate(&self) -> Result<(), Invalid> {
+        ensure(
             self.schema_version == SCHEMA_VERSION,
-            "unsupported tick provenance schema {} (expected {SCHEMA_VERSION})",
-            self.schema_version
-        );
-        ensure!(is_sha256(&self.pipeline_id), "invalid pipeline_id");
-        ensure!(
+            Invalid::Schema {
+                found: self.schema_version,
+            },
+        )?;
+        ensure(
+            is_sha256(&self.pipeline_id),
+            Invalid::Digest {
+                field: "pipeline_id",
+            },
+        )?;
+        ensure(
             self.pipeline_id == self.expected_pipeline_id(),
-            "pipeline_id does not match the supplied run configuration"
-        );
-        ensure!(is_sha256(&self.binary_sha256), "invalid binary_sha256");
-        ensure!(is_sha256(&self.corpus_sha256), "invalid corpus_sha256");
-        ensure!(is_sha256(&self.scope_policy), "invalid scope_policy");
-        for (name, value) in [
+            Invalid::PipelineId,
+        )?;
+        ensure(
+            is_sha256(&self.binary_sha256),
+            Invalid::Digest {
+                field: "binary_sha256",
+            },
+        )?;
+        ensure(
+            is_sha256(&self.corpus_sha256),
+            Invalid::Digest {
+                field: "corpus_sha256",
+            },
+        )?;
+        ensure(
+            is_sha256(&self.scope_policy),
+            Invalid::Digest {
+                field: "scope_policy",
+            },
+        )?;
+        for (field, value) in [
             ("binary_version", self.binary_version.as_str()),
             ("embed_model", self.embed_model.as_str()),
             ("chunk_version", self.chunk_version.as_str()),
@@ -143,121 +238,141 @@ impl SearchRunProvenance {
             ("relevance_policy", self.relevance_policy.as_str()),
             ("result_policy", self.result_policy.as_str()),
         ] {
-            ensure!(
+            ensure(
                 !value.is_empty() && value.len() <= 256,
-                "{name} must contain 1..=256 bytes"
-            );
+                Invalid::Length { field },
+            )?;
         }
-        ensure!(
+        ensure(
             self.embed_model == crate::config::EMBED_MODEL
                 && self.embed_dims == crate::config::EMBED_DIMS
                 && self.chunk_version == crate::config::CHUNK_VERSION,
-            "tick provenance embed/chunk identity does not match this binary"
-        );
-        ensure!(
+            Invalid::IndexIdentity,
+        )?;
+        ensure(
             self.embedded_chunks <= self.indexed_chunks,
-            "embedded_chunks exceeds indexed_chunks"
-        );
-        ensure!(
+            Invalid::EmbeddedChunks,
+        )?;
+        ensure(
             (1..=MAX_PROVENANCE_LIMIT).contains(&self.limit),
-            "limit must be between 1 and {MAX_PROVENANCE_LIMIT}"
-        );
+            Invalid::Limit,
+        )?;
         let expected_fusion_limit = (self.limit * 4).max(crate::search::RERANK_POOL_MIN);
-        ensure!(
+        ensure(
             self.fusion_limit == expected_fusion_limit,
-            "fusion_limit does not match the fixed note-level pool policy"
-        );
-        ensure!(
+            Invalid::FusionLimit,
+        )?;
+        ensure(
             self.fusion_limit <= usize::MAX / 3,
-            "fusion_limit is too large for source-depth arithmetic"
-        );
-        ensure!(
+            Invalid::FusionLimitTooLarge,
+        )?;
+        ensure(
             self.source_limit == (self.fusion_limit * 3).max(30),
-            "source_limit does not match the fixed hybrid candidate policy"
-        );
-        ensure!(
+            Invalid::SourceLimit,
+        )?;
+        ensure(
             self.candidate_pool <= self.fusion_limit && self.candidate_pool <= self.indexed_chunks,
-            "candidate_pool exceeds the requested/indexed pool"
-        );
-        ensure!(
+            Invalid::CandidatePool,
+        )?;
+        ensure(
             self.returned <= self.limit && self.returned <= self.candidate_pool,
-            "returned exceeds limit or candidate pool"
-        );
-        ensure!(
+            Invalid::Returned,
+        )?;
+        ensure(
             self.scope_elided <= self.limit && self.returned + self.scope_elided <= self.limit,
-            "returned + scope_elided exceeds limit"
-        );
+            Invalid::ScopeElided,
+        )?;
         if self.candidate_pool == 0 {
-            ensure!(
+            ensure(
                 self.rerank_cap == 0 && self.returned == 0,
-                "an empty candidate pool must have zero cap and results"
-            );
+                Invalid::EmptyPool,
+            )?;
         } else {
-            ensure!(
+            ensure(
                 self.rerank_cap > 0 && self.rerank_cap <= self.candidate_pool,
-                "rerank_cap must be within the candidate pool"
-            );
+                Invalid::RerankCapOutsidePool,
+            )?;
         }
-        ensure!(
+        ensure(
             self.rerank_cap == crate::search::rerank_cap(self.limit, self.candidate_pool, false),
-            "rerank_cap does not match the fixed capped-prefix policy"
-        );
-        ensure!(
+            Invalid::RerankCap,
+        )?;
+        ensure(
             self.index_refresh_requested || !self.index_refresh_succeeded,
-            "index refresh cannot succeed when it was not requested"
-        );
-        ensure!(self.full_body, "tick provenance requires full-body search");
-        ensure!(
+            Invalid::UnrequestedRefresh,
+        )?;
+        ensure(
+            self.full_body,
+            Invalid::Requires {
+                what: "full-body search",
+            },
+        )?;
+        ensure(
             self.note_level,
-            "tick provenance requires note-level search"
-        );
-        ensure!(
-            !self.metadata_filters,
-            "tick provenance schema 1 does not support metadata-filtered runs"
-        );
-        ensure!(self.exact_requested, "tick provenance requires --exact");
-        ensure!(
+            Invalid::Requires {
+                what: "note-level search",
+            },
+        )?;
+        ensure(!self.metadata_filters, Invalid::MetadataFilters)?;
+        ensure(self.exact_requested, Invalid::Requires { what: "--exact" })?;
+        ensure(
             self.vector_backend == "exact",
-            "tick provenance requires the exact vector backend"
-        );
-        ensure!(
+            Invalid::Requires {
+                what: "the exact vector backend",
+            },
+        )?;
+        ensure(
             self.automatic_exact_cutoff == crate::vector::EXACT_SCAN_CUTOFF,
-            "unexpected automatic exact cutoff"
-        );
-        ensure!(
+            Invalid::Unexpected {
+                what: "automatic exact cutoff",
+            },
+        )?;
+        ensure(
             self.rerank_model == crate::rerank::MODEL_ID,
-            "unexpected reranker identity"
-        );
-        ensure!(
+            Invalid::Unexpected {
+                what: "reranker identity",
+            },
+        )?;
+        ensure(
             (0..=crate::rerank::MAX_CONTEXT_RADIUS).any(|radius| {
                 crate::rerank::policy_id(radius).is_ok_and(|policy| policy == self.rerank_policy)
             }),
-            "unsupported rerank policy {:?}",
-            self.rerank_policy
-        );
-        ensure!(
+            Invalid::Unsupported {
+                what: "rerank policy",
+                value: self.rerank_policy.clone(),
+            },
+        )?;
+        ensure(
             self.relevance_policy == crate::relevance::POLICY,
-            "unexpected relevance policy"
-        );
-        ensure!(
+            Invalid::Unexpected {
+                what: "relevance policy",
+            },
+        )?;
+        ensure(
             self.fusion_policy == crate::search::FUSION_POLICY,
-            "unsupported fusion policy {:?}",
-            self.fusion_policy
-        );
-        ensure!(
+            Invalid::Unsupported {
+                what: "fusion policy",
+                value: self.fusion_policy.clone(),
+            },
+        )?;
+        ensure(
             self.fusion_candidate_pool == FUSION_CANDIDATE_POOL,
-            "unsupported fusion candidate pool {:?}",
-            self.fusion_candidate_pool
-        );
-        ensure!(
+            Invalid::Unsupported {
+                what: "fusion candidate pool",
+                value: self.fusion_candidate_pool.clone(),
+            },
+        )?;
+        ensure(
             self.result_policy == RESULT_POLICY,
-            "unsupported result policy {:?}",
-            self.result_policy
-        );
-        ensure!(
+            Invalid::Unsupported {
+                what: "result policy",
+                value: self.result_policy.clone(),
+            },
+        )?;
+        ensure(
             self.rerank_policy != "none",
-            "tick provenance requires reranking"
-        );
+            Invalid::Requires { what: "reranking" },
+        )?;
         Ok(())
     }
 }
@@ -312,58 +427,59 @@ impl HitRankProvenance {
         self.event_id = self.expected_event_id(run, path);
     }
 
-    pub fn validate_ranks(&self, run: &SearchRunProvenance) -> Result<()> {
-        ensure!(
+    pub fn validate_ranks(&self, run: &SearchRunProvenance) -> Result<(), Invalid> {
+        ensure(
             (1..=run.candidate_pool).contains(&self.fusion_rank),
-            "fusion_rank {} is outside candidate pool 1..={}",
-            self.fusion_rank,
-            run.candidate_pool
-        );
-        for (name, rank) in [
+            Invalid::FusionRank {
+                rank: self.fusion_rank,
+                pool: run.candidate_pool,
+            },
+        )?;
+        for (field, rank) in [
             ("bm25_rank", self.bm25_rank),
             ("cosine_rank", self.cosine_rank),
         ] {
-            ensure!(
+            ensure(
                 rank.is_none_or(|value| (1..=run.source_limit).contains(&value)),
-                "{name} must be within the requested source depth"
-            );
+                Invalid::SourceRank { field },
+            )?;
         }
-        ensure!(
+        ensure(
             (1..=run.returned).contains(&self.final_rank),
-            "final_rank {} is outside returned results 1..={}",
-            self.final_rank,
-            run.returned
-        );
+            Invalid::FinalRank {
+                rank: self.final_rank,
+                returned: run.returned,
+            },
+        )?;
         if self.rerank_scored {
-            ensure!(
-                self.fusion_rank <= run.rerank_cap,
-                "scored event came from beyond the rerank cap"
-            );
-            ensure!(
+            ensure(self.fusion_rank <= run.rerank_cap, Invalid::ScoredBeyondCap)?;
+            ensure(
                 self.rerank_rank
                     .is_some_and(|rank| (1..=run.rerank_cap).contains(&rank)),
-                "scored event requires a rerank_rank within the cap"
-            );
+                Invalid::ScoredWithoutRank,
+            )?;
         } else {
-            ensure!(
+            ensure(
                 self.fusion_rank > run.rerank_cap,
-                "unscored event came from inside the rerank cap"
-            );
-            ensure!(
-                self.rerank_rank.is_none(),
-                "unscored event cannot have rerank_rank"
-            );
+                Invalid::UnscoredInsideCap,
+            )?;
+            ensure(self.rerank_rank.is_none(), Invalid::UnscoredWithRank)?;
         }
         Ok(())
     }
 
-    pub fn validate_for_path(&self, run: &SearchRunProvenance, path: &str) -> Result<()> {
+    pub fn validate_for_path(&self, run: &SearchRunProvenance, path: &str) -> Result<(), Invalid> {
         self.validate_ranks(run)?;
-        ensure!(is_sha256(&self.event_id), "invalid event_id");
-        ensure!(
+        ensure(
+            is_sha256(&self.event_id),
+            Invalid::Digest { field: "event_id" },
+        )?;
+        ensure(
             self.event_id == self.expected_event_id(run, path),
-            "event_id does not bind these ranks to path {path:?} and the supplied run"
-        );
+            Invalid::EventId {
+                path: path.to_owned(),
+            },
+        )?;
         Ok(())
     }
 }
@@ -385,16 +501,16 @@ pub struct TickEventBatch {
 }
 
 impl TickEventBatch {
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<(), Invalid> {
         self.run.validate()?;
-        ensure!(
+        ensure(
             !self.events.is_empty() && self.events.len() <= MAX_EVENTS_PER_TICK,
-            "events must contain 1..={MAX_EVENTS_PER_TICK} presented notes"
-        );
-        ensure!(
+            Invalid::EventCount,
+        )?;
+        ensure(
             self.events.len() <= self.run.returned,
-            "more events than returned search hits"
-        );
+            Invalid::MoreEventsThanHits,
+        )?;
         let mut paths = HashSet::new();
         let mut fusion_ranks = HashSet::new();
         let mut bm25_ranks = HashSet::new();
@@ -402,17 +518,19 @@ impl TickEventBatch {
         let mut rerank_ranks = HashSet::new();
         let mut final_ranks = HashSet::new();
         for event in &self.events {
-            ensure!(
+            ensure(
                 paths.insert(event.path.as_str()),
-                "duplicate event path {:?}",
-                event.path
-            );
-            ensure!(
+                Invalid::DuplicatePath {
+                    path: event.path.clone(),
+                },
+            )?;
+            ensure(
                 fusion_ranks.insert(event.provenance.fusion_rank),
-                "duplicate fusion_rank {}",
-                event.provenance.fusion_rank
-            );
-            for (name, rank, ranks) in [
+                Invalid::DuplicateFusionRank {
+                    rank: event.provenance.fusion_rank,
+                },
+            )?;
+            for (field, rank, ranks) in [
                 ("bm25_rank", event.provenance.bm25_rank, &mut bm25_ranks),
                 (
                     "cosine_rank",
@@ -425,16 +543,17 @@ impl TickEventBatch {
                     &mut rerank_ranks,
                 ),
             ] {
-                ensure!(
+                ensure(
                     rank.is_none_or(|rank| ranks.insert(rank)),
-                    "duplicate {name}"
-                );
+                    Invalid::DuplicateRank { field },
+                )?;
             }
-            ensure!(
+            ensure(
                 final_ranks.insert(event.provenance.final_rank),
-                "duplicate final_rank {}",
-                event.provenance.final_rank
-            );
+                Invalid::DuplicateFinalRank {
+                    rank: event.provenance.final_rank,
+                },
+            )?;
             event.provenance.validate_for_path(&self.run, &event.path)?;
         }
         Ok(())

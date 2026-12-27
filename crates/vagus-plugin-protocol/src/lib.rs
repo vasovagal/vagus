@@ -122,9 +122,8 @@ impl Event {
     }
 
     /// Serialize to a single NDJSON line (no trailing newline).
-    pub fn to_line(&self) -> String {
-        // Events are flat and always serialize; unwrap is safe.
-        serde_json::to_string(self).expect("Event serializes")
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
     }
 }
 
@@ -155,7 +154,7 @@ mod tests {
                 no_index: false,
             },
         ] {
-            let line = ev.to_line();
+            let line = ev.to_line().unwrap();
             let back = Event::parse_line(&line).expect("parses");
             assert_eq!(format!("{ev:?}"), format!("{back:?}"));
         }
@@ -164,14 +163,12 @@ mod tests {
     #[test]
     fn progress_total_optional() {
         let ev = Event::parse_line(r#"{"type":"progress","done":1}"#).unwrap();
-        match ev {
-            Event::Progress { done, total, msg } => {
-                assert_eq!(done, 1);
-                assert!(total.is_none());
-                assert!(msg.is_empty());
-            }
-            _ => panic!("wrong variant"),
-        }
+        let Event::Progress { done, total, msg } = ev else {
+            panic!("wrong variant: {ev:?}");
+        };
+        assert_eq!(done, 1);
+        assert!(total.is_none());
+        assert!(msg.is_empty());
     }
 
     #[test]

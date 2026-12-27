@@ -8,27 +8,260 @@
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
-// Only the `--smart` path (smart_query) prewarms models on threads, so this is generate-gated to keep
-// the lean (`--no-default-features`) build warning-free.
+use std::num::{ParseFloatError, ParseIntError};
 #[cfg(feature = "generate")]
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::Serialize;
+use thiserror::Error;
 
 use crate::config::Config;
-use crate::db::Db;
-use crate::embed::Embedder;
+use crate::db::{self, ChunkText, Db};
+use crate::embed::{self, Embedder};
 use crate::index;
-use crate::lex::Lex;
+use crate::lex::{self, Lex};
 use crate::provenance::{
-    FUSION_CANDIDATE_POOL, HitRankProvenance, MAX_PROVENANCE_LIMIT, RESULT_POLICY, SCHEMA_VERSION,
-    SearchRunProvenance,
+    FUSION_CANDIDATE_POOL, HitRankProvenance, Invalid, MAX_PROVENANCE_LIMIT, RESULT_POLICY,
+    SCHEMA_VERSION, SearchRunProvenance,
 };
-use crate::rerank::{Reranker, sigmoid};
+use crate::rerank::{self, Reranker, sigmoid};
+#[cfg(feature = "generate")]
+use crate::rewrite;
 use crate::scope::Scope;
+use crate::util::{FingerprintError, SinceDuration};
+use crate::vector::{self, VectorIndex};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("index lacks {key} provenance; run vagus reindex")]
+    UnpinnedIndex { key: &'static str },
+    #[error("index embed_dims provenance is invalid; run vagus reindex")]
+    InvalidDims(#[source] ParseIntError),
+    #[error("missing internal fusion rank for tick provenance")]
+    NoFusionRank,
+    #[error("--rerank-context requires --rerank or --smart")]
+    ContextWithoutRerank,
+    #[error(
+        "--tick-provenance requires --json --full --rerank --exact with note-level hybrid search, limit 1..={MAX_PROVENANCE_LIMIT}, and no smart/filter/score/relevance floor"
+    )]
+    ProvenanceFlags,
+    #[error("--relevance/--min-relevance require --mode hybrid or --mode vec")]
+    RelevanceNeedsCosine,
+    #[error(
+        "--relevance/--min-relevance are unavailable with --smart because multi-query fusion does not retain original-query cosine; use --rerank"
+    )]
+    RelevanceWithSmart,
+    #[error("index changed during provenance search; discard the run and retry")]
+    IndexChanged,
+    #[error(transparent)]
+    Index(#[from] index::Error),
+    #[error(transparent)]
+    Provenance(#[from] Invalid),
+    #[error(transparent)]
+    Fingerprint(#[from] FingerprintError),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Lex(#[from] lex::Error),
+    #[error(transparent)]
+    Embed(#[from] embed::Error),
+    #[error(transparent)]
+    Vector(#[from] vector::Error),
+    #[error(transparent)]
+    Rerank(#[from] rerank::Error),
+    #[cfg(feature = "generate")]
+    #[error(transparent)]
+    Rewrite(#[from] rewrite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    pub fn interrupted(&self) -> Option<&index::Interrupted> {
+        match self {
+            Self::Index(error) => error.interrupted(),
+            #[cfg(feature = "generate")]
+            Self::Rewrite(_) => None,
+            Self::UnpinnedIndex { .. }
+            | Self::InvalidDims(_)
+            | Self::NoFusionRank
+            | Self::ContextWithoutRerank
+            | Self::ProvenanceFlags
+            | Self::RelevanceNeedsCosine
+            | Self::RelevanceWithSmart
+            | Self::IndexChanged
+            | Self::Provenance(_)
+            | Self::Fingerprint(_)
+            | Self::Db(_)
+            | Self::Sqlite(_)
+            | Self::Lex(_)
+            | Self::Embed(_)
+            | Self::Vector(_)
+            | Self::Rerank(_)
+            | Self::Json(_) => None,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Error)]
+pub enum UnitIntervalError {
+    #[error("`{raw}` is not a number")]
+    NotANumber {
+        raw: String,
+        source: ParseFloatError,
+    },
+    #[error("must be a finite number in 0.0..=1.0 (got {raw})")]
+    OutOfRange { raw: String },
+}
+
+fn unit_interval(raw: &str) -> std::result::Result<f32, UnitIntervalError> {
+    let value: f32 = raw
+        .parse()
+        .map_err(|source| UnitIntervalError::NotANumber {
+            raw: raw.to_owned(),
+            source,
+        })?;
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err(UnitIntervalError::OutOfRange {
+            raw: raw.to_owned(),
+        })
+    }
+}
+
+#[derive(clap::Args)]
+pub struct SearchArgs {
+    /// The query text.
+    pub query: String,
+    /// Which retriever(s) to use.
+    #[arg(long, value_enum, default_value_t = Mode::Hybrid)]
+    pub mode: Mode,
+    /// Emit machine-readable JSON (stable shape unless explicit --tick-provenance wraps it).
+    #[arg(long)]
+    pub json: bool,
+    /// Emit a versioned `{run,hits}` wrapper with truthful fused/source/rerank/final ranks for
+    /// presentation ticks. Requires the exact+reranked full-body tier-2 pipeline (ADR 0021/G25).
+    #[arg(long)]
+    pub tick_provenance: bool,
+    /// Max results: distinct notes by default; individual chunks with --chunks.
+    #[arg(long, default_value_t = 10)]
+    pub limit: usize,
+    /// Skip the automatic incremental index refresh before searching.
+    #[arg(long)]
+    pub no_index: bool,
+    /// Show full detail: full vault path, full heading breadcrumb, and the full snippet (the
+    /// pre-compaction layout — no width truncation, no same-note grouping).
+    #[arg(long, short = 'l')]
+    pub verbose: bool,
+    /// Show results from every context, ignoring any inherited .vagus exclusion rules.
+    #[arg(long)]
+    pub all: bool,
+    /// Reorder results with the in-core cross-encoder reranker (tier-1; loads a ~150MB model on
+    /// first use). Re-scores a deeper candidate pool against full chunk bodies. RRF is untouched.
+    #[arg(long)]
+    pub rerank: bool,
+    /// Give the reranker up to N adjacent chunks on each side of the matched chunk (0-2).
+    /// Search results still return only the matched chunk body. Requires --rerank or --smart.
+    #[arg(long, default_value_t = 0, value_parser = rerank::parse_context_radius)]
+    pub rerank_context: usize,
+    /// Include each hit's full chunk body in the output (the `--json` skill path consumes this;
+    /// human output prints the untruncated body). Default output is unchanged.
+    #[arg(long)]
+    pub full: bool,
+    /// Drop hits scoring below this percent of the top hit (relative-to-top; mode-dependent feel).
+    #[arg(long)]
+    pub min_score: Option<f32>,
+    /// Show each hit's bounded semantic relevance: finite EmbeddingGemma cosine clamped to
+    /// [0,1]. A heuristic, not a probability; JSON names the policy. Opt-in so default
+    /// human/JSON output stays stable. Unsupported with --mode bm25 or --smart, which has no
+    /// retained original-query cosine.
+    #[arg(long)]
+    pub relevance: bool,
+    /// Drop hits below this bounded semantic relevance floor (0.0..=1.0); implies --relevance.
+    /// A positive floor drops hits without an original-query cosine and disables adaptive tidy.
+    #[arg(long, value_parser = unit_interval)]
+    pub min_relevance: Option<f32>,
+    /// Tier-1 "smart" search: a local model expands the query (lex/vec/HyDE variants), each is
+    /// retrieved and fused, then reranked. Offline, no coding agent. Implies --rerank. Requires the
+    /// `generate` build feature (falls back to --rerank if absent).
+    #[arg(long)]
+    pub smart: bool,
+    /// Keep only notes created within this window (e.g. `10h`, `5d`, `3m`, or `1y`). Uses the
+    /// frontmatter `created` time, falling back to file mtime for notes without it (ADR 0017).
+    /// A post-rank filter — ranking (RRF) is unchanged.
+    #[arg(long, value_name = "DURATION")]
+    pub since: Option<SinceDuration>,
+    /// Keep only notes whose frontmatter `source` matches (case-insensitive). Notes without a
+    /// `source` are excluded when this is set (ADR 0017). A post-rank filter — RRF is unchanged.
+    #[arg(long, value_name = "STR")]
+    pub source: Option<String>,
+    /// Print a per-stage timing breakdown to stderr (rewrite/embed/rerank load + compute, fuse,
+    /// total). Diagnostic for `--smart`/`--rerank`; stdout and the `--json` shape are unchanged.
+    #[arg(long)]
+    pub timings: bool,
+    /// Force exact brute-force semantic search in every mode instead of usearch HNSW (ADR 0019).
+    /// Exact is already automatic below 10k embedded chunks; this is the large-corpus oracle.
+    #[arg(long)]
+    pub exact: bool,
+    /// Return individual chunk hits instead of one best-chunk hit per note; --limit then counts
+    /// chunks (the pre-0.7 behavior — ADR 0020).
+    #[arg(long)]
+    pub chunks: bool,
+    /// Fill up to --limit by disabling the adaptive low-signal RRF-tail cutoff. Only affects
+    /// plain hybrid note results; ranking and scores are unchanged (ADR 0023).
+    #[arg(long)]
+    pub exhaustive: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Query<'a> {
+    pub text: &'a str,
+    pub mode: Mode,
+    pub limit: usize,
+    pub scope: &'a Scope,
+    pub full: bool,
+    pub rerank: bool,
+    pub rerank_context: usize,
+    pub since: Option<i64>,
+    pub source: Option<&'a str>,
+    pub exact: bool,
+    pub timings: bool,
+    pub chunks: bool,
+    pub score_floor: bool,
+}
+
+impl<'a> Query<'a> {
+    pub fn new(text: &'a str, mode: Mode, limit: usize, scope: &'a Scope) -> Self {
+        Self {
+            text,
+            mode,
+            limit,
+            scope,
+            full: false,
+            rerank: false,
+            rerank_context: 0,
+            since: None,
+            source: None,
+            exact: false,
+            timings: false,
+            chunks: false,
+            score_floor: false,
+        }
+    }
+}
+
+pub struct Answer {
+    pub hits: Vec<Hit>,
+    elided: usize,
+    meta: QueryMeta,
+}
 
 /// RRF constant (guardrail G8).
 const RRF_K: f32 = 60.0;
@@ -184,6 +417,22 @@ pub enum Mode {
     Vec,
 }
 
+impl Mode {
+    pub fn reads_vectors(self) -> bool {
+        match self {
+            Self::Hybrid | Self::Vec => true,
+            Self::Bm25 => false,
+        }
+    }
+
+    fn is_fused(self) -> bool {
+        match self {
+            Self::Hybrid => true,
+            Self::Bm25 | Self::Vec => false,
+        }
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct Hit {
     pub chunk_id: String,
@@ -307,18 +556,20 @@ fn provenance_index_snapshot(cfg: &Config) -> Result<ProvenanceIndexSnapshot> {
             as usize,
         embed_model: db
             .meta_get("embed_model")?
-            .context("index lacks embed_model provenance; run vagus reindex")?,
+            .ok_or(Error::UnpinnedIndex { key: "embed_model" })?,
         embed_dims: db
             .meta_get("embed_dims")?
-            .context("index lacks embed_dims provenance; run vagus reindex")?
+            .ok_or(Error::UnpinnedIndex { key: "embed_dims" })?
             .parse()
-            .context("index embed_dims provenance is invalid; run vagus reindex")?,
-        chunk_version: db
-            .meta_get("chunk_version")?
-            .context("index lacks chunk_version provenance; run vagus reindex")?,
+            .map_err(Error::InvalidDims)?,
+        chunk_version: db.meta_get("chunk_version")?.ok_or(Error::UnpinnedIndex {
+            key: "chunk_version",
+        })?,
         tantivy_version: db
             .meta_get("tantivy_version")?
-            .context("index lacks tantivy_version provenance; run vagus reindex")?,
+            .ok_or(Error::UnpinnedIndex {
+                key: "tantivy_version",
+            })?,
     };
     tx.commit()?;
     Ok(snapshot)
@@ -337,21 +588,15 @@ struct ProvenanceResponse<'a> {
     hits: Vec<ProvenanceHit<'a>>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_tick_provenance(
-    hits: &[Hit],
-    query_meta: QueryMeta,
+    answer: &Answer,
+    args: &SearchArgs,
+    scope: &Scope,
     snapshot: ProvenanceIndexSnapshot,
-    limit: usize,
-    rerank_context: usize,
-    metadata_filters: bool,
-    cwd_scope: bool,
-    scope_policy: String,
-    scope_elided: usize,
-    index_refresh_requested: bool,
     index_refresh_succeeded: bool,
     binary_sha256: String,
 ) -> Result<()> {
+    let Answer { hits, elided, meta } = answer;
     let mut run = SearchRunProvenance {
         schema_version: SCHEMA_VERSION,
         pipeline_id: String::new(),
@@ -369,23 +614,23 @@ fn emit_tick_provenance(
         fusion_candidate_pool: FUSION_CANDIDATE_POOL.to_owned(),
         vector_backend: "exact".to_owned(),
         exact_requested: true,
-        automatic_exact_cutoff: crate::vector::EXACT_SCAN_CUTOFF,
-        rerank_model: crate::rerank::MODEL_ID.to_owned(),
-        rerank_policy: crate::rerank::policy_id(rerank_context)?,
+        automatic_exact_cutoff: vector::EXACT_SCAN_CUTOFF,
+        rerank_model: rerank::MODEL_ID.to_owned(),
+        rerank_policy: rerank::policy_id(args.rerank_context)?,
         relevance_policy: crate::relevance::POLICY.to_owned(),
-        source_limit: query_meta.source_limit,
-        fusion_limit: query_meta.fusion_limit,
-        candidate_pool: query_meta.candidate_pool,
-        rerank_cap: query_meta.rerank_cap,
-        limit,
+        source_limit: meta.source_limit,
+        fusion_limit: meta.fusion_limit,
+        candidate_pool: meta.candidate_pool,
+        rerank_cap: meta.rerank_cap,
+        limit: args.limit,
         returned: hits.len(),
         full_body: true,
         note_level: true,
-        metadata_filters,
-        cwd_scope,
-        scope_policy,
-        scope_elided,
-        index_refresh_requested,
+        metadata_filters: args.since.is_some() || args.source.is_some(),
+        cwd_scope: !args.all,
+        scope_policy: scope.policy_id(),
+        scope_elided: *elided,
+        index_refresh_requested: !args.no_index,
         index_refresh_succeeded,
         result_policy: RESULT_POLICY.to_owned(),
     };
@@ -396,9 +641,7 @@ fn emit_tick_provenance(
     for (i, hit) in hits.iter().enumerate() {
         let mut provenance = HitRankProvenance {
             event_id: String::new(),
-            fusion_rank: hit.fusion_rank.ok_or_else(|| {
-                anyhow::anyhow!("missing internal fusion rank for tick provenance")
-            })?,
+            fusion_rank: hit.fusion_rank.ok_or(Error::NoFusionRank)?,
             bm25_rank: hit.bm25_rank,
             cosine_rank: hit.cosine_rank,
             rerank_rank: hit.rerank_rank,
@@ -453,7 +696,7 @@ fn passes_min_relevance(hit: &Hit, floor: f32) -> bool {
 /// `(chunk_id, cosine)`, preserving rank order and dropping any key with no surviving chunk row
 /// (ADR 0019). usearch returns u64 keys; the reverse map lives in the indexed `chunks.vec_key` column.
 fn vec_topk(
-    vindex: &dyn crate::vector::VectorIndex,
+    vindex: &dyn VectorIndex,
     db: &Db,
     qv: &[f32],
     limit: usize,
@@ -479,7 +722,7 @@ fn vec_search(
 ) -> Result<Vec<(String, f32)>> {
     let mut emb = Embedder::new(&cfg.cache_dir)?;
     let qv = emb.embed_query(query)?; // normalized
-    let vindex = crate::vector::open_for_search(cfg, db, exact)?;
+    let vindex = vector::open_for_search(cfg, db, exact)?;
     vec_topk(vindex.as_ref(), db, &qv, limit)
 }
 
@@ -505,7 +748,12 @@ fn rrf(lists: &[Vec<String>], limit: usize) -> Vec<(String, f32)> {
 fn hydrate(db: &Db, ranked: Vec<Scored>, keep_body: bool) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
     for s in ranked {
-        if let Some((path, heading, body)) = db.chunk_row(&s.id)? {
+        if let Some(ChunkText {
+            path,
+            heading,
+            body,
+        }) = db.chunk_row(&s.id)?
+        {
             // Note-level filter fields (`created`/`source`) live in a sibling read so the hot display
             // join stays unchanged; absent rows (pre-v4) default to None (ADR 0017).
             let (created, source) = db.chunk_filter_fields(&s.id)?.unwrap_or((None, None));
@@ -557,7 +805,7 @@ fn rerank_documents(
     for hit in hits {
         let center_body = hit.body.as_deref().unwrap_or_default();
         let window = db.chunk_window(&hit.path, &hit.chunk_id, reranker.context_radius())?;
-        let Some(center_index) = window.iter().position(|(_, id, _)| id == &hit.chunk_id) else {
+        let Some(center_index) = window.iter().position(|chunk| chunk.id == hit.chunk_id) else {
             // A second process can replace this derived row between hydration and the neighbor read.
             // Preserve a useful center-only rerank rather than letting optional context erase a hit.
             documents.push(reranker.prepare_context(query, center_body, &[], &[])?);
@@ -565,15 +813,15 @@ fn rerank_documents(
         };
         let before: Vec<&str> = window[..center_index]
             .iter()
-            .map(|(_, _, body)| body.as_str())
+            .map(|chunk| chunk.body.as_str())
             .collect();
         let after: Vec<&str> = window[center_index + 1..]
             .iter()
-            .map(|(_, _, body)| body.as_str())
+            .map(|chunk| chunk.body.as_str())
             .collect();
         documents.push(reranker.prepare_context(
             query,
-            &window[center_index].2,
+            &window[center_index].body,
             &before,
             &after,
         )?);
@@ -586,23 +834,22 @@ fn rerank_documents(
 /// optionally reading `rerank_context` adjacent chunks without changing the returned Hit;
 /// `chunks` skips note-level dedup, returning raw chunk hits (ADRs 0015/0020). A retained finite
 /// original-query cosine also populates internal `Hit.relevance`; `run` controls opt-in rendering.
-#[allow(clippy::too_many_arguments)]
-pub fn query(
-    cfg: &Config,
-    q: &str,
-    mode: Mode,
-    limit: usize,
-    scope: &Scope,
-    full: bool,
-    rerank: bool,
-    rerank_context: usize,
-    since: Option<i64>,
-    source: Option<&str>,
-    exact: bool,
-    timings: bool,
-    chunks: bool,
-    score_floor: bool,
-) -> Result<(Vec<Hit>, usize, QueryMeta)> {
+pub fn query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
+    let Query {
+        text: q,
+        mode,
+        limit,
+        scope,
+        full,
+        rerank,
+        rerank_context,
+        since,
+        source,
+        exact,
+        timings,
+        chunks,
+        score_floor,
+    } = *query;
     let t_total = Instant::now();
     let mut t = SmartTimings::default();
     let db = Db::open(&cfg.db_path())?;
@@ -615,7 +862,7 @@ pub fn query(
     } else {
         limit
     };
-    let source_limit = if matches!(mode, Mode::Hybrid) {
+    let source_limit = if mode.is_fused() {
         (pool * 3).max(30)
     } else {
         pool
@@ -737,16 +984,16 @@ pub fn query(
         t.print(if rerank { "rerank" } else { "plain" });
     }
     let (hits, elided) = apply_scope(hits, scope);
-    Ok((
+    Ok(Answer {
         hits,
         elided,
-        QueryMeta {
+        meta: QueryMeta {
             source_limit,
             fusion_limit: pool,
             candidate_pool,
             rerank_cap: actual_rerank_cap,
         },
-    ))
+    })
 }
 
 /// Post-rank `--since`/`--source` filter (ADR 0017). Mirrors `apply_scope`: prunes already-ranked
@@ -846,22 +1093,24 @@ fn apply_rerank_prefix(hits: Vec<Hit>, cap: usize, order: Vec<(usize, f32)>) -> 
 /// (k=60, unchanged — G8), and the fused pool is reranked against the *original* query on full bodies.
 /// Offline, no coding agent — the local sibling of the Opus search skill.
 #[cfg(feature = "generate")]
-#[allow(clippy::too_many_arguments)]
-fn smart_query(
-    cfg: &Config,
-    q: &str,
-    limit: usize,
-    scope: &Scope,
-    full: bool,
-    rerank_context: usize,
-    since: Option<i64>,
-    source: Option<&str>,
-    exact: bool,
-    timings: bool,
-    chunks: bool,
-    score_floor: bool,
-) -> Result<(Vec<Hit>, usize, QueryMeta)> {
+fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     use crate::rewrite::{Kind, Rewriter, Variant};
+
+    let Query {
+        text: q,
+        mode: _,
+        limit,
+        scope,
+        full,
+        rerank: _,
+        rerank_context,
+        since,
+        source,
+        exact,
+        timings,
+        chunks,
+        score_floor,
+    } = *query;
 
     let t_total = Instant::now();
     let mut t = SmartTimings::default();
@@ -875,11 +1124,11 @@ fn smart_query(
     // the process (G14). Trades a little peak RAM (all three models briefly resident) for latency. On a
     // worker panic we rebuild on the main thread, so run_query's "smart unavailable → --rerank"
     // graceful fallback still holds.
-    let mut emb_warm: Option<JoinHandle<Result<Embedder>>> = Some({
+    let mut emb_warm: Option<JoinHandle<std::result::Result<Embedder, embed::Error>>> = Some({
         let cache = cfg.cache_dir.clone();
         std::thread::spawn(move || Embedder::new(&cache))
     });
-    let rr_warm: JoinHandle<Result<Reranker>> = {
+    let rr_warm: JoinHandle<std::result::Result<Reranker, rerank::Error>> = {
         let cache = cfg.cache_dir.clone();
         std::thread::spawn(move || Reranker::new(&cache, rerank_context))
     };
@@ -888,10 +1137,14 @@ fn smart_query(
     //    the cache first (Fix C); a hit skips the LLM entirely — load + decode — which is the big win
     //    for iterative re-querying. On a miss, run the local LLM (the long pole; the prewarm threads
     //    load meanwhile), then store the result. The Rewriter is dropped after expanding, freeing RAM.
-    let cache_key = crate::rewrite::expansion_cache_key(q);
-    let cached: Option<Vec<Variant>> = db
-        .expansion_cache_get(&cache_key)?
-        .and_then(|json| serde_json::from_str(&json).ok());
+    let cache_key = rewrite::expansion_cache_key(q);
+    let cached: Option<Vec<Variant>> = db.expansion_cache_get(&cache_key)?.and_then(|json| {
+        serde_json::from_str(&json)
+            .inspect_err(|error| {
+                eprintln!("vagus: expanding again, the cached expansion is unreadable: {error}");
+            })
+            .ok()
+    });
     let variants = match cached {
         // Cache hit: rewrite_load_ms / rewrite_decode_ms stay 0.0 — no model was touched.
         Some(v) => v,
@@ -903,8 +1156,11 @@ fn smart_query(
             let v = rw.expand(q)?;
             t.rewrite_decode_ms = ms_since(t0);
             // Best-effort cache write; a failure here just means the next run regenerates.
-            if let Ok(json) = serde_json::to_string(&v) {
-                let _ = db.expansion_cache_put(&cache_key, &json);
+            if let Err(error) = serde_json::to_string(&v)
+                .map_err(Error::from)
+                .and_then(|json| Ok(db.expansion_cache_put(&cache_key, &json)?))
+            {
+                eprintln!("vagus: query expansion not cached: {error}");
             }
             v
         }
@@ -914,37 +1170,39 @@ fn smart_query(
     //    vec/hyde variant via vector. Load the embedder + open the vector index once (lazily).
     let mut plans: Vec<(bool, &str)> = vec![(false, q), (true, q)];
     for v in &variants {
-        plans.push((!matches!(v.kind, Kind::Lex), v.text.as_str()));
+        let is_vec = match v.kind {
+            Kind::Vec | Kind::Hyde => true,
+            Kind::Lex => false,
+        };
+        plans.push((is_vec, v.text.as_str()));
     }
 
     let lex = Lex::open(&cfg.tantivy_dir())?;
-    let mut emb: Option<Embedder> = None;
-    let mut vindex: Option<Box<dyn crate::vector::VectorIndex>> = None;
+    let mut semantic: Option<(Embedder, Box<dyn VectorIndex>)> = None;
     let mut lists: Vec<Vec<String>> = Vec::new();
     for (is_vec, text) in plans {
         if is_vec {
-            if emb.is_none() {
-                let t0 = Instant::now();
-                // Collect the prewarmed embedder (Fix B); join is instant if the thread finished
-                // during the LLM decode. A worker panic falls back to a foreground build.
-                let e = match emb_warm.take() {
-                    Some(h) => match h.join() {
-                        Ok(r) => r?,
-                        Err(_) => Embedder::new(&cfg.cache_dir)?,
-                    },
-                    None => Embedder::new(&cfg.cache_dir)?,
-                };
-                emb = Some(e);
-                // Forward the explicit oracle flag in every tier. Automatic exact selection still
-                // handles personal-scale corpora; `--smart --exact` must also force it above cutoff.
-                vindex = Some(crate::vector::open_for_search(cfg, &db, exact)?);
-                t.embed_load_ms += ms_since(t0);
-            }
+            let (emb, vindex) = match &mut semantic {
+                Some(loaded) => loaded,
+                None => {
+                    let t0 = Instant::now();
+                    // Collect the prewarmed embedder (Fix B); join is instant if the thread finished
+                    // during the LLM decode. A worker panic falls back to a foreground build.
+                    let emb = match emb_warm.take().map(JoinHandle::join) {
+                        Some(Ok(warmed)) => warmed?,
+                        Some(Err(_)) | None => Embedder::new(&cfg.cache_dir)?,
+                    };
+                    // Forward the explicit oracle flag in every tier. Automatic exact selection still
+                    // handles personal-scale corpora; `--smart --exact` must also force it above cutoff.
+                    let vindex = vector::open_for_search(cfg, &db, exact)?;
+                    t.embed_load_ms += ms_since(t0);
+                    semantic.insert((emb, vindex))
+                }
+            };
             let t0 = Instant::now();
-            let qv = emb.as_mut().unwrap().embed_query(text)?;
-            let vi = vindex.as_deref().expect("vector index opened above");
+            let qv = emb.embed_query(text)?;
             lists.push(
-                vec_topk(vi, &db, &qv, pool)?
+                vec_topk(vindex.as_ref(), &db, &qv, pool)?
                     .into_iter()
                     .map(|(id, _)| id)
                     .collect(),
@@ -964,8 +1222,7 @@ fn smart_query(
     // Retrieval is complete. Release the embedder before widened quadratic-attention inference;
     // keeping two ONNX sessions resident buys no latency now and materially raises `--smart
     // --rerank-context` peak memory. The vector sidecar is likewise no longer needed.
-    drop(vindex);
-    drop(emb);
+    drop(semantic);
 
     // 3) Fuse all lists, hydrate with bodies.
     let t0 = Instant::now();
@@ -1024,16 +1281,16 @@ fn smart_query(
         t.print("smart");
     }
     let (hits, elided) = apply_scope(hits, scope);
-    Ok((
+    Ok(Answer {
         hits,
         elided,
-        QueryMeta {
+        meta: QueryMeta {
             source_limit: pool,
             fusion_limit: pool,
             candidate_pool,
             rerank_cap: actual_rerank_cap,
         },
-    ))
+    })
 }
 
 /// Drop hits whose path matches the active scope, returning the kept hits and the number elided.
@@ -1054,40 +1311,10 @@ fn apply_scope(hits: Vec<Hit>, scope: &Scope) -> (Vec<Hit>, usize) {
 /// Dispatch the retrieval: tier-1 `--smart` (local expand → multi-query fuse → rerank) when the
 /// `generate` feature is built and requested, else the plain (optionally `--rerank`ed) query. A smart
 /// run that can't load its model degrades to `--rerank` with a warning.
-#[allow(clippy::too_many_arguments)]
-fn run_query(
-    cfg: &Config,
-    q: &str,
-    mode: Mode,
-    limit: usize,
-    scope: &Scope,
-    full: bool,
-    rerank: bool,
-    rerank_context: usize,
-    smart: bool,
-    since: Option<i64>,
-    source: Option<&str>,
-    exact: bool,
-    timings: bool,
-    chunks: bool,
-    score_floor: bool,
-) -> Result<(Vec<Hit>, usize, QueryMeta)> {
+fn run_query(cfg: &Config, request: &Query<'_>, smart: bool) -> Result<Answer> {
     #[cfg(feature = "generate")]
     if smart {
-        match smart_query(
-            cfg,
-            q,
-            limit,
-            scope,
-            full,
-            rerank_context,
-            since,
-            source,
-            exact,
-            timings,
-            chunks,
-            score_floor,
-        ) {
+        match smart_query(cfg, request) {
             Ok(r) => return Ok(r),
             Err(e) => {
                 eprintln!("vagus: local rewriter unavailable ({e}); falling back to --rerank")
@@ -1102,89 +1329,68 @@ fn run_query(
     }
     query(
         cfg,
-        q,
-        mode,
-        limit,
-        scope,
-        full,
-        rerank || smart,
-        rerank_context,
-        since,
-        source,
-        exact,
-        timings,
-        chunks,
-        score_floor,
+        &Query {
+            rerank: request.rerank || smart,
+            ..*request
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    cfg: &Config,
-    q: &str,
-    mode: Mode,
-    json: bool,
-    tick_provenance: bool,
-    limit: usize,
-    no_index: bool,
-    verbose: bool,
-    all: bool,
-    full: bool,
-    rerank: bool,
-    rerank_context: usize,
-    min_score: Option<f32>,
-    show_relevance: bool,
-    min_relevance: Option<f32>,
-    smart: bool,
-    since: Option<i64>,
-    source: Option<&str>,
-    exact: bool,
-    timings: bool,
-    chunks: bool,
-    exhaustive: bool,
-) -> Result<()> {
+pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
+    let &SearchArgs {
+        mode,
+        json,
+        limit,
+        verbose,
+        full,
+        rerank,
+        rerank_context,
+        min_score,
+        min_relevance,
+        smart,
+        chunks,
+        ..
+    } = args;
+    let since = args.since.as_ref().map(SinceDuration::cutoff);
+    let source = args.source.as_deref();
     if rerank_context > 0 && !rerank && !smart {
-        bail!("--rerank-context requires --rerank or --smart");
+        return Err(Error::ContextWithoutRerank);
     }
-    if tick_provenance
+    if args.tick_provenance
         && (!json
             || !full
             || !rerank
-            || !exact
-            || !matches!(mode, Mode::Hybrid)
+            || !args.exact
+            || !mode.is_fused()
             || smart
             || chunks
             || min_score.is_some()
-            || show_relevance
+            || args.relevance
             || min_relevance.is_some()
             || since.is_some()
             || source.is_some()
             || !(1..=MAX_PROVENANCE_LIMIT).contains(&limit))
     {
-        bail!(
-            "--tick-provenance requires --json --full --rerank --exact with note-level hybrid search, limit 1..={MAX_PROVENANCE_LIMIT}, and no smart/filter/score/relevance floor"
-        );
+        return Err(Error::ProvenanceFlags);
     }
-    let relevance_requested = show_relevance || min_relevance.is_some();
-    if relevance_requested && matches!(mode, Mode::Bm25) {
-        bail!("--relevance/--min-relevance require --mode hybrid or --mode vec");
+    let relevance_requested = args.relevance || min_relevance.is_some();
+    if relevance_requested && !mode.reads_vectors() {
+        return Err(Error::RelevanceNeedsCosine);
     }
     if relevance_requested && smart {
-        bail!(
-            "--relevance/--min-relevance are unavailable with --smart because multi-query fusion does not retain original-query cosine; use --rerank"
-        );
+        return Err(Error::RelevanceWithSmart);
     }
     // Keep results fresh: an incremental refresh before searching so a just-edited or just-dropped
     // note is findable. Cheap when nothing changed (mtime fast-path; the model only loads if a file
     // actually changed). `--no-index` skips it.
-    let index_refreshed = if no_index {
+    let index_refreshed = if args.no_index {
         false
     } else {
         // AutoRefresh: an interrupted rebuild is left for an explicit `vagus index` (ADR 0029).
         match index::run(cfg, index::IndexMode::AutoRefresh) {
             Ok(stats) => !stats.deferred,
             // Ctrl-C during the refresh stops the whole search, not just the refresh.
-            Err(error) if error.is::<index::Interrupted>() => return Err(error),
+            Err(error) if error.interrupted().is_some() => return Err(error.into()),
             Err(error) => {
                 eprintln!("vagus: index refresh skipped ({error})");
                 false
@@ -1193,40 +1399,45 @@ pub fn run(
     };
     // Fingerprint the executable before retrieval as well as the index. A concurrent binary
     // replacement must not make the completed run claim code bytes this process did not execute.
-    let provenance_binary = tick_provenance
-        .then(crate::util::executable_fingerprint)
-        .transpose()?;
-    let provenance_before = tick_provenance
-        .then(|| provenance_index_snapshot(cfg))
-        .transpose()?;
+    let provenance = if args.tick_provenance {
+        Some((
+            crate::util::executable_fingerprint()?,
+            provenance_index_snapshot(cfg)?,
+        ))
+    } else {
+        None
+    };
     // Discover directory-scoped exclusions by walking up from the CWD, unless `--all` bypasses scoping.
-    let scope = if all {
+    let scope = if args.all {
         Scope::none()
     } else {
-        Scope::discover()?
+        Scope::discover()
     };
     // A `--min-score` floor that can actually drop hits lifts the rerank cap (rerank the whole pool)
     // so the tail shares the head's sigmoid scale — otherwise the relative-to-top floor would drop
     // every tail-filled slot (raw RRF score vs sigmoid top). A zero/absent floor drops nothing, so it
     // keeps the fast capped path.
     let score_floor = min_score.is_some_and(|f| f > 0.0);
-    let (mut hits, elided, query_meta) = run_query(
+    let mut answer = run_query(
         cfg,
-        q,
-        mode,
-        limit,
-        &scope,
-        full,
-        rerank,
-        rerank_context,
+        &Query {
+            text: &args.query,
+            mode,
+            limit,
+            scope: &scope,
+            full,
+            rerank,
+            rerank_context,
+            since,
+            source,
+            exact: args.exact,
+            timings: args.timings,
+            chunks,
+            score_floor,
+        },
         smart,
-        since,
-        source,
-        exact,
-        timings,
-        chunks,
-        score_floor,
     )?;
+    let hits = &mut answer.hits;
     // Explicit quality floor: when supplied, the caller owns tail selection and the adaptive gate
     // below stays out of the way.
     if let Some(floor) = min_score {
@@ -1242,18 +1453,18 @@ pub fn run(
     // Context tidiness (ADR 0023/G9d): for the plain tier-0 hybrid note path, `--limit` is a ceiling,
     // not a quota. If a robust RRF score knee separates a high-signal prefix from a real tail, drop
     // only that suffix. Unsupported/mixed-score modes fail open; --exhaustive restores the old fill.
-    let tidy_omitted = if !exhaustive
+    let tidy_omitted = if !args.exhaustive
         && fusion_supports_adaptive_tidy(FUSION_POLICY)
         && min_score.is_none()
         && min_relevance.is_none()
-        && matches!(mode, Mode::Hybrid)
+        && mode.is_fused()
         && !rerank
         && !smart
         && !chunks
         && hits.len() == limit
     {
         let scores: Vec<f32> = hits.iter().filter_map(|h| h.rrf).collect();
-        let protected_through = source_champion_through(&hits);
+        let protected_through = source_champion_through(hits);
         let keep = if scores.len() == hits.len() {
             tidy_rrf_prefix_len(&scores, protected_through)
         } else {
@@ -1268,7 +1479,7 @@ pub fn run(
 
     // Preserve both default human rendering and the stable default JSON Hit shape. Relevance exists
     // only under explicit opt-in (a floor implies opt-in); ranking/filter decisions above are done.
-    for hit in &mut hits {
+    for hit in hits {
         if relevance_requested {
             hit.relevance_policy = Some(crate::relevance::POLICY);
         } else {
@@ -1276,27 +1487,15 @@ pub fn run(
             hit.relevance_policy = None;
         }
     }
-    if tick_provenance {
-        let provenance_after = provenance_index_snapshot(cfg)?;
-        if provenance_before.as_ref() != Some(&provenance_after) {
-            bail!("index changed during provenance search; discard the run and retry");
+    match provenance {
+        Some((binary_sha256, before)) => {
+            let after = provenance_index_snapshot(cfg)?;
+            if before != after {
+                return Err(Error::IndexChanged);
+            }
+            emit_tick_provenance(&answer, args, &scope, after, index_refreshed, binary_sha256)?;
         }
-        emit_tick_provenance(
-            &hits,
-            query_meta,
-            provenance_after,
-            limit,
-            rerank_context,
-            since.is_some() || source.is_some(),
-            !all,
-            scope.policy_id(),
-            elided,
-            !no_index,
-            index_refreshed,
-            provenance_binary.expect("captured with --tick-provenance"),
-        )?;
-    } else {
-        emit(&hits, json, verbose, full, relevance_requested);
+        None => emit(&answer.hits, args, relevance_requested)?,
     }
     if tidy_omitted > 0 {
         let msg = format!(
@@ -1309,8 +1508,11 @@ pub fn run(
             println!("{}", Style::detect().dim(&format!("— {msg}")));
         }
     }
-    if elided > 0 {
-        let msg = format!("{elided} hit(s) elided by inherited config (--all to show)");
+    if answer.elided > 0 {
+        let msg = format!(
+            "{} hit(s) elided by inherited config (--all to show)",
+            answer.elided
+        );
         if json {
             // `--json` stdout stays a pure array of Hit; the notice goes to stderr.
             eprintln!("vagus: {msg}");
@@ -1425,17 +1627,14 @@ fn truncate_cols(s: &str, w: usize) -> String {
 /// Max hits shown per note before collapsing to a "+N more" line.
 const PER_FILE_CAP: usize = 3;
 
-fn emit(hits: &[Hit], json: bool, verbose: bool, full: bool, show_relevance: bool) {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(hits).unwrap_or_else(|_| "[]".into())
-        );
-        return;
+fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(hits)?);
+        return Ok(());
     }
     if hits.is_empty() {
         println!("(no results)");
-        return;
+        return Ok(());
     }
     // The primary score is used only for the legacy display and the explicitly marked fallback when
     // a relevance-requested hit has no original-query cosine.
@@ -1446,7 +1645,7 @@ fn emit(hits: &[Hit], json: bool, verbose: bool, full: bool, show_relevance: boo
         );
     }
 
-    if verbose || full {
+    if args.verbose || args.full {
         // Pre-compaction layout: full path, full breadcrumb, no width truncation. With `--full`,
         // print the entire chunk body; otherwise the (≤200-char) snippet.
         for (i, h) in hits.iter().enumerate() {
@@ -1474,14 +1673,14 @@ fn emit(hits: &[Hit], json: bool, verbose: bool, full: bool, show_relevance: boo
             } else {
                 println!("{:>2}. {:>3}%  {loc}", i + 1, rel(h.score, top));
             }
-            let text = if full {
+            let text = if args.full {
                 h.body.as_deref().unwrap_or(&h.snippet)
             } else {
                 &h.snippet
             };
             println!("    {text}");
         }
-        return;
+        return Ok(());
     }
 
     let st = Style::detect();
@@ -1557,6 +1756,7 @@ fn emit(hits: &[Hit], json: bool, verbose: bool, full: bool, show_relevance: boo
             println!("{}", st.dim(&format!("    …   +{more} more in this note")));
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
