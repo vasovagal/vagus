@@ -157,8 +157,8 @@ brew tap and choose their own home/vault paths; follow the README when helping t
 
 ```sh
 cargo build              # first build fetches prebuilt ONNX Runtime (network, one-time)
-cargo test
-cargo clippy --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets
 ./target/debug/vagus …   # run dev builds from target/, never install them
 vagus doctor             # verify symlink, model cache, dylib, dims, index health
 vagus status
@@ -183,6 +183,8 @@ VAGUS_DATA_DIR=/tmp/vagus-dev ./target/debug/vagus index
 Push a `vX.Y.Z` tag; see [`RELEASING.md`](./RELEASING.md). The CI/release pipeline follows the laws in
 `xrl/agents` `LAWS.md`: split-by-event (`ci.yml` on PR/main, `release.yml` on tags — no test re-run),
 native-per-arch matrix (no emulation), centralized pinned-SHA caching, re-run-safe release.
+`security.yml` checks the lockfile for advisories every week and whenever it changes; `deny.toml` holds
+the exceptions, each with its reason.
 
 A successful tag workflow also validates all three public release assets and updates
 `vasovagal.github.io` through the Vagus-specific `LANDING_PAGE_DEPLOY_KEY`, producing an idempotent

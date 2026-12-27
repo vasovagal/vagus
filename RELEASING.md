@@ -54,5 +54,6 @@ and commit only the rendered formula to the tap.
 
 ## Targets
 
-macOS **arm64**, Linux **arm64**, Linux **amd64** (native runners). Intel macOS isn't shipped —
+macOS **arm64**, Linux **arm64**, Linux **amd64** (native runners). Linux builds need glibc 2.39, as in
+Ubuntu 24.04. Intel macOS isn't shipped —
 `cargo install --git https://github.com/vasovagal/vagus`.
