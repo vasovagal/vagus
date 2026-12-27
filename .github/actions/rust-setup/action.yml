@@ -1,53 +1,47 @@
 name: rust-setup
-description: >
-  Install the Rust toolchain and restore caches, configured identically across CI and release
-  (Law 8). Also caches the prebuilt ONNX Runtime that `ort` downloads at build time (the one heavy
-  upstream — tens of MB, so GitHub Actions cache rather than S3; a named budget exception to Law 5).
+description: Install the latest stable Rust and restore the caches, the same way in every workflow.
 
 inputs:
   components:
-    description: "Extra rustup components, space-separated (e.g. 'clippy rustfmt')."
-    required: false
+    description: Extra rustup components, separated by spaces.
     default: ""
   cache-key:
-    description: >
-      Stable cache segment, passed to rust-cache as shared-key (not key). rust-cache's default key
-      includes the job name (github.job), so using shared-key drops that segment and lets any job
-      with the same value restore one shared cache — that's how the warm-cache job on main and the
-      release build job share a single rel-<target> cache. Use the same value everywhere they collide.
-    required: false
-    default: ""
+    description: Jobs with the same key share one cache, whatever their names.
+    required: true
 
 runs:
   using: composite
   steps:
     - name: Toolchain (latest stable)
       shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
       run: |
-        # CI must ride the LATEST stable rustc, not the runner image's baked-in (often weeks-old) stable.
-        # `rustup update stable` guarantees it; the bare `... || rustup toolchain install stable` skipped the
-        # update whenever a toolchain was already active. (LAWS §8: keep rust-setup identical across repos.)
         rustup update stable --no-self-update
         rustup default stable
-        if [ -n "${{ inputs.components }}" ]; then rustup component add ${{ inputs.components }}; fi
+        # shellcheck disable=SC2086
+        if [ -n "$COMPONENTS" ]; then rustup component add $COMPONENTS; fi
         rustc -V && cargo -V
 
-    - name: Rust cache (registry + target)
-      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+    - name: Cargo registry and target
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        # shared-key (not key): rust-cache's auto key embeds ${{ github.job }}, so a warm-cache job
-        # and the release `build` job would never share. shared-key keys purely on this value, so the
-        # main-seeded `rel-<target>` cache is restorable by the tag build (GitHub scope: current ref +
-        # default branch). One-time cost: existing job-segmented caches go cold once on this change.
         shared-key: ${{ inputs.cache-key }}
+        # Only main's caches reach other branches and tags; copies saved elsewhere push them out.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
-    - name: Cache ONNX Runtime prebuilt (ort)
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+    - name: Find the ONNX Runtime version
+      id: ort
+      shell: bash
+      run: |
+        version=$(sed -n '/^name = "ort-sys"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)
+        test -n "$version"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: ONNX Runtime
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/Library/Caches/ort.pyke.io
           ~/.cache/ort.pyke.io
-        # ort pins its prebuilt to its own version; key on the Cargo.lock entry so a bump busts it.
-        key: ort-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-        restore-keys: |
-          ort-${{ runner.os }}-${{ runner.arch }}-
+        key: ort-${{ runner.os }}-${{ runner.arch }}-${{ steps.ort.outputs.version }}

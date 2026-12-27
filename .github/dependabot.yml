@@ -1,0 +1,27 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    groups:
+      cargo:
+        update-types: [minor, patch]
+        # These three can change stored vectors, chunks or what the binary links, so each comes alone.
+        exclude-patterns: [fastembed, usearch, pulldown-cmark]
+    ignore:
+      # They follow the versions fastembed uses.
+      - dependency-name: hf-hub
+      - dependency-name: tokenizers
+      - dependency-name: ort
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directories: [/, /.github/actions/rust-setup]
+    groups:
+      actions:
+        patterns: ["*"]
+    schedule:
+      interval: weekly
+      day: monday

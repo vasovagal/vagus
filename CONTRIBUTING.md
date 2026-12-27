@@ -11,8 +11,8 @@ binding invariant list.
 
 ```sh
 cargo build              # first build fetches a prebuilt ONNX Runtime (network, one-time)
-cargo test
-cargo clippy --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets
 cargo fmt                # run before every push (CI runs cargo fmt --check)
 ./target/debug/vagus --version   # run dev builds from target/; do not shadow the brew binary
 vagus doctor             # network-free installed-binary health/cache check

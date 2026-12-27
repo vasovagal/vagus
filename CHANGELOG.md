@@ -9,6 +9,15 @@ entries above it accumulate under **Unreleased** until the next `vX.Y.Z` tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Linux x86_64 build starts on Ubuntu 24.04 again.** 0.15.1 needs glibc 2.43, because GitHub's
+  default Linux machine moved to Ubuntu 26.04. Both Linux builds are now made on 24.04 (glibc 2.39).
+
+### Security
+
+- Updated the TLS, HTTP/2, zstd, URL and JSON libraries past their published advisories.
+
 ## [0.15.1] — 2026-12-25
 
 ### Fixed

@@ -12,11 +12,12 @@ concurrency:
   cancel-in-progress: false # Law 19: never cancel a half-finished release
 
 permissions:
-  contents: write # create the release + upload assets in THIS repo (GITHUB_TOKEN)
+  contents: read
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
@@ -25,7 +26,10 @@ jobs:
 
   create-release:
     needs: check
-    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Create release if absent (idempotent)
         env:
@@ -45,11 +49,17 @@ jobs:
             target: aarch64-apple-darwin
           - runner: ubuntu-24.04-arm # native Linux arm64 (Law 1: native, not qemu)
             target: aarch64-unknown-linux-gnu
-          - runner: ubuntu-latest # Linux amd64
+          # Not ubuntu-latest: its newer glibc made a binary that Ubuntu 24.04 can't start.
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+    permissions:
+      contents: write
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/rust-setup
         with:
           cache-key: rel-${{ matrix.target }}
@@ -74,7 +84,8 @@ jobs:
 
   update-site:
     needs: [check, create-release, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Verify public release and read publication time
         id: release
@@ -103,7 +114,7 @@ jobs:
           echo "published_at=$published_at" >> "$GITHUB_OUTPUT"
 
       - name: Check out landing page with Vagus-scoped deploy key
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vasovagal/vasovagal.github.io
           path: landing-page
@@ -123,9 +134,10 @@ jobs:
 
   update-homebrew:
     needs: [check, create-release, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Verify stable version and public assets
