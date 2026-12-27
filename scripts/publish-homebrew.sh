@@ -31,9 +31,10 @@ git -C "$work" config user.email 'homebrew-publisher[bot]@users.noreply.github.c
 for attempt in 1 2 3 4 5; do
   git -C "$work" fetch -q origin "$branch"
   git -C "$work" reset -q --hard FETCH_HEAD
-  [ -f "$work/$recipe" ] && [ ! -L "$work/$recipe" ] && [ ! -L "$work/${recipe%/*}" ] || {
-    echo "tap recipe missing or symlinked: $recipe" >&2; exit 1;
-  }
+  if [ ! -f "$work/$recipe" ] || [ -L "$work/$recipe" ] || [ -L "$work/${recipe%/*}" ]; then
+    echo "tap recipe missing or symlinked: $recipe" >&2
+    exit 1
+  fi
   current=$(python3 - "$work/$recipe" "$recipe" <<'PY'
 import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text()
