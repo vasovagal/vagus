@@ -1,32 +1,14 @@
-//! Heading-aware Markdown chunking with token-budgeted sub-splitting.
-//!
-//! Split a note on H1–H3 headings into sections; each section carries its heading-path breadcrumb
-//! (e.g. "H1 > H2"). A section that fits the token budget becomes one chunk. A section over budget is
-//! sub-split on paragraph boundaries (greedily packed, with a re-prepended overlap tail) so chunks
-//! stay sized to the embedder's context window (G20). H4–H6 headings stay inline as body text. A note
-//! with no headings still indexes fine (G3) — short ones as a single chunk, long ones sub-split.
-//!
-//! **Fenced code blocks are atomic:** because we now sub-split *within* a section, the splitter tracks
-//! prose vs. fenced-code segments and never cuts inside a code block — an over-budget block is emitted
-//! whole as its own chunk.
-//!
-//! `chunk_id = sha256(path + "#" + ord)` is stable for a stable file, so re-chunking an unchanged
-//! file yields identical ids.
-
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 
 use crate::frontmatter::producer_search_text;
 use crate::util::sha256_hex;
 
-/// Target chunk size in *estimated* tokens, sized well under EmbeddingGemma's 2048-token context
-/// (G20). Apes qmd's ~900-token chunks.
+// Well under the embedder's 2048-token context.
 const CHUNK_BUDGET_TOKENS: usize = 900;
-/// Overlap (estimated tokens) re-prepended to each continuation sub-chunk for retrieval continuity.
 const CHUNK_OVERLAP_TOKENS: usize = 128;
 
-/// Dep-free token estimate. ~3.5 chars/token is conservative (i.e. over-counts) for token-dense
-/// technical content, keeping us safely under the hard context limit without a tokenizer in the hot
-/// path (G11).
+// About 3.5 characters a token over-counts technical text, which keeps a chunk under the hard
+// context limit without a tokenizer.
 fn estimate_tokens(s: &str) -> usize {
     ((s.chars().count() as f32) / 3.5).ceil() as usize
 }
@@ -45,7 +27,6 @@ impl ChunkKind {
         }
     }
 
-    /// Inverse of [`Self::as_i64`] for rows read back from SQLite.
     pub fn from_i64(value: i64) -> Self {
         if value == Self::ProducerMetadata.as_i64() {
             Self::ProducerMetadata
@@ -64,7 +45,6 @@ pub struct Chunk {
     pub body: String,
 }
 
-/// A run of section content: prose can be split at paragraph boundaries; fenced code is atomic.
 #[derive(Debug, Clone)]
 enum Seg {
     Prose(String),
@@ -82,31 +62,20 @@ fn level_num(l: HeadingLevel) -> usize {
     }
 }
 
-/// One non-Vagus top-level field whose compact JSON value is projected into a searchable chunk
-/// (ADR 0028). The original frontmatter remains untouched in the Markdown source of truth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProducerMetadata {
     pub key: String,
     pub search_text: String,
 }
 
-/// Hand-parsed note-level frontmatter used for filters (ADR 0017) and validated producer metadata
-/// search chunks (ADR 0028). Lifecycle fields remain filters only; they never become chunk text.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Frontmatter {
-    /// Raw `created` value (e.g. `2026-05-29T18:02`), if present. Parsed to a unix timestamp by the
-    /// caller (`index`) so this module stays free of a timezone dependency.
     pub created: Option<String>,
-    /// Raw `source` value (provenance), if present. NULL `source` never matches `--source`.
     pub source: Option<String>,
-    /// Non-owned top-level fields with valid compact JSON values, in source order.
     pub producer_metadata: Vec<ProducerMetadata>,
 }
 
-/// Extract indexed values from a complete leading YAML frontmatter block. `created` / `source` are
-/// hand-parsed scalar filters; non-Vagus fields are accepted for search only when their one-line value
-/// parses as JSON, matching the safe producer contract from ADR 0027. An absent or unclosed block
-/// returns the default so parsing mirrors `strip_frontmatter` exactly without adding a YAML dependency.
+// An absent or unclosed block yields the default, matching `strip_frontmatter`.
 pub fn parse_frontmatter(text: &str) -> Frontmatter {
     let mut parsed = Frontmatter::default();
     let mut lines = text.lines();
@@ -149,7 +118,6 @@ pub fn parse_frontmatter(text: &str) -> Frontmatter {
     Frontmatter::default()
 }
 
-/// Return the note body with a leading YAML frontmatter block (`---` … `---`) removed.
 fn strip_frontmatter(text: &str) -> String {
     let mut lines = text.lines();
     if lines.next() == Some("---") {
@@ -171,19 +139,12 @@ fn strip_frontmatter(text: &str) -> String {
     text.to_string()
 }
 
-/// Split `text` (the note at vault-relative `path`) into heading-aware, budget-sized content chunks,
-/// followed by dedicated chunks for valid producer JSON fields (ADR 0028). Vagus lifecycle
-/// frontmatter remains excluded. Metadata is kept in its own chunk kind so rerank context windows do
-/// not displace neighboring note content.
 pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
     let producer_metadata = parse_frontmatter(text).producer_metadata;
-    // Strip the complete YAML block before ordinary Markdown chunking. Selected producer fields are
-    // reintroduced only through their normalized, bounded searchable projection below.
     let md = strip_frontmatter(text);
 
-    // Heading breadcrumb stack of (level, text) for levels 1..=3.
     let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut sections: Vec<(String, Vec<Seg>)> = Vec::new(); // (heading_path, segments)
+    let mut sections: Vec<(String, Vec<Seg>)> = Vec::new();
     let mut segs: Vec<Seg> = Vec::new();
     let mut prose = String::new();
     let mut code = String::new();
@@ -200,7 +161,6 @@ pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
             .join(" > ")
     };
 
-    // Flush the current prose buffer into the segment list (dropping a whitespace-only buffer).
     fn flush_prose(segs: &mut Vec<Seg>, prose: &mut String) {
         if !prose.trim().is_empty() {
             segs.push(Seg::Prose(std::mem::take(prose)));
@@ -224,13 +184,11 @@ pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
                 in_heading = None;
                 let title = heading_buf.trim().to_string();
                 if lvl <= 3 {
-                    // Close the current section, then update the breadcrumb and open a new one.
                     flush_prose(&mut segs, &mut prose);
                     sections.push((heading_path(&stack), std::mem::take(&mut segs)));
                     stack.retain(|(l, _)| *l < lvl);
                     stack.push((lvl, title));
                 } else {
-                    // H4–H6: keep the heading text inline in the body.
                     prose.push_str(&title);
                     prose.push('\n');
                 }
@@ -257,7 +215,6 @@ pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
                     prose.push_str(&t);
                 }
             }
-            // Inline code (backtick span) is always prose, never inside a fenced block.
             Event::Code(t) => {
                 if in_heading.is_some() {
                     heading_buf.push_str(&t);
@@ -272,7 +229,6 @@ pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
                     prose.push('\n');
                 }
             }
-            // Paragraph/rule end → a blank line, so paragraphs are separable when sub-splitting.
             Event::End(TagEnd::Paragraph) | Event::Rule => prose.push_str("\n\n"),
             _ => {}
         }
@@ -297,13 +253,10 @@ pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
             );
         }
         if chunks.len() > before {
-            continue; // section carried real body text
+            continue;
         }
-        // Empty-bodied section. tantivy indexes the `heading` field for BM25 (lex.rs), so this
-        // section's heading tokens are only searchable via its own heading_path. Drop it only when a
-        // descendant section carries the same breadcrumb (the ancestor tokens survive there anyway);
-        // a bodyless *leaf* heading (e.g. an "Open Questions" placeholder) would otherwise vanish from
-        // the index, so keep it as a heading-only chunk. A truly contentless note indexes nothing.
+        // A heading with no body is searchable only through a chunk of its own, unless a
+        // descendant's breadcrumb repeats it.
         let covered_by_descendant = sections.iter().any(|(hp, _)| {
             hp.len() > heading_path.len()
                 && hp.starts_with(heading_path.as_str())
@@ -323,9 +276,7 @@ pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
             );
         }
     }
-    // Producer metadata comes last, preserving every content chunk's historical ord/id. Each
-    // top-level field is independently budgeted; a large JSON value can therefore span several
-    // metadata chunks without exceeding the embedding target.
+    // Metadata goes last so that content chunks keep their ord, and so their id.
     for metadata in producer_metadata {
         let heading_path = format!("Frontmatter > {}", metadata.key);
         for body in pack_section(&[Seg::Prose(metadata.search_text)]) {
@@ -345,8 +296,6 @@ pub fn chunk_markdown(path: &str, text: &str) -> Vec<Chunk> {
     chunks
 }
 
-/// Append a chunk, assigning its `ord` (and thus `chunk_id = sha256(path#ord)`) from the current
-/// output position — so dropping an empty section renumbers everything after it.
 fn push_chunk(
     chunks: &mut Vec<Chunk>,
     path: &str,
@@ -364,10 +313,6 @@ fn push_chunk(
     });
 }
 
-/// Pack a section's segments into chunk bodies, each ≈ ≤ `CHUNK_BUDGET_TOKENS` (an oversize fenced
-/// code block is the one allowed exception — kept atomic). May return a single empty body for a
-/// heading-only section; the caller keeps a bodyless *leaf* heading as a heading-only chunk (so its
-/// heading text stays searchable) and drops an empty section whose breadcrumb a descendant carries.
 fn pack_section(segs: &[Seg]) -> Vec<String> {
     let budget = CHUNK_BUDGET_TOKENS;
     let pieces = to_pieces(segs, budget);
@@ -375,13 +320,12 @@ fn pack_section(segs: &[Seg]) -> Vec<String> {
         return vec![String::new()];
     }
 
-    // `cur` holds only *new* content; `overlap` is the tail carried from the previous chunk and is
-    // prepended at assembly time. Keeping them separate means we never emit a pure-overlap chunk.
+    // `cur` holds only new content, so a chunk that is nothing but overlap is never emitted.
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut overlap = String::new();
     for p in &pieces {
-        let oversize = estimate_tokens(p) > budget; // only an atomic code block can be oversize
+        let oversize = estimate_tokens(p) > budget;
         let would = estimate_tokens(&overlap) + estimate_tokens(&cur) + estimate_tokens(p);
         if !cur.is_empty() && (oversize || would > budget) {
             let full = assemble(&overlap, &cur);
@@ -409,7 +353,6 @@ fn pack_section(segs: &[Seg]) -> Vec<String> {
     out
 }
 
-/// Join an optional overlap tail in front of the current chunk content (both trimmed).
 fn assemble(overlap: &str, cur: &str) -> String {
     if overlap.trim().is_empty() {
         cur.trim().to_string()
@@ -418,7 +361,6 @@ fn assemble(overlap: &str, cur: &str) -> String {
     }
 }
 
-/// Flatten segments into packable pieces, each ≤ budget (except an atomic code block kept whole).
 fn to_pieces(segs: &[Seg], budget: usize) -> Vec<String> {
     let mut pieces = Vec::new();
     for seg in segs {
@@ -426,7 +368,7 @@ fn to_pieces(segs: &[Seg], budget: usize) -> Vec<String> {
             Seg::Code(t) => {
                 let t = t.trim_end();
                 if !t.is_empty() {
-                    pieces.push(t.to_string()); // kept whole even if over budget
+                    pieces.push(t.to_string());
                 }
             }
             Seg::Prose(t) => {
@@ -447,7 +389,6 @@ fn to_pieces(segs: &[Seg], budget: usize) -> Vec<String> {
     pieces
 }
 
-/// Greedily split an over-budget paragraph at whitespace into ≤ budget word-runs.
 fn hard_split_words(para: &str, budget: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -457,8 +398,8 @@ fn hard_split_words(para: &str, budget: usize) -> Vec<String> {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
-            // JSON strings, URLs, and hashes can be one enormous whitespace-free token. Split such a
-            // run by Unicode scalar count rather than silently exceeding the embedding window.
+            // JSON strings, URLs and hashes can be one whitespace-free token larger than the
+            // budget.
             let mut piece = String::new();
             let mut piece_chars = 0;
             for ch in word.chars() {
@@ -488,8 +429,6 @@ fn hard_split_words(para: &str, budget: usize) -> Vec<String> {
     out
 }
 
-/// The trailing ~`CHUNK_OVERLAP_TOKENS` of `prev`, snapped to a whitespace boundary so we don't start
-/// a continuation chunk mid-word.
 fn overlap_tail(prev: &str) -> String {
     let overlap_chars = ((CHUNK_OVERLAP_TOKENS as f32) * 3.5) as usize;
     let total = prev.chars().count();
@@ -498,7 +437,6 @@ fn overlap_tail(prev: &str) -> String {
     }
     let start = total - overlap_chars;
     let tail: String = prev.chars().skip(start).collect();
-    // Snap forward to the first whitespace so we begin on a word boundary.
     match tail.find(char::is_whitespace) {
         Some(i) => tail[i..].trim_start().to_string(),
         None => tail,
@@ -608,13 +546,11 @@ mod tests {
 
     #[test]
     fn long_headingless_note_splits_into_multiple_chunks() {
-        // ~30 paragraphs of ~200 chars each (~6000 chars ≈ 1700 tokens) — over the ~900 budget.
         let para = "This is a sentence of reasonably typical prose that carries some weight and \
                     fills out a paragraph so the estimator counts a good number of tokens here.";
         let md = (0..30).map(|_| para).collect::<Vec<_>>().join("\n\n");
         let c = chunk_markdown("long.md", &md);
         assert!(c.len() > 1, "expected multiple chunks, got {}", c.len());
-        // Every prose chunk stays within budget.
         for ch in &c {
             assert!(
                 estimate_tokens(&ch.body) <= CHUNK_BUDGET_TOKENS + CHUNK_OVERLAP_TOKENS + 5,
@@ -622,7 +558,6 @@ mod tests {
                 estimate_tokens(&ch.body)
             );
         }
-        // Ids are dense + stable across a second run.
         let again = chunk_markdown("long.md", &md);
         assert_eq!(c.len(), again.len());
         assert_eq!(c[0].id, again[0].id);
@@ -630,8 +565,6 @@ mod tests {
 
     #[test]
     fn empty_leaf_section_keeps_its_heading_for_search() {
-        // Middle H2 has no body but is a leaf (no descendant). Its heading tokens are only indexed
-        // via its own heading_path, so it survives as a heading-only chunk between its neighbours.
         let md = "# T\n## A\nalpha\n## Empty\n## B\nbeta\n";
         let c = chunk_markdown("m.md", md);
         assert_eq!(c.len(), 3);
@@ -642,8 +575,6 @@ mod tests {
             "bodyless leaf keeps its heading as body"
         );
         assert_eq!(c[2].heading_path, "T > B");
-        // ord/chunk_id pin: the empty preamble ("") and bare "T" ancestor were dropped, so "T > A"
-        // is renumbered to ord 0 (not its raw section index). This is the shift the reindex exists for.
         assert_eq!(c[0].id, sha256_hex(b"m.md#0"));
         assert_eq!(c[1].id, sha256_hex(b"m.md#1"));
         assert_eq!(c[2].id, sha256_hex(b"m.md#2"));
@@ -651,8 +582,6 @@ mod tests {
 
     #[test]
     fn outline_stub_keeps_every_leaf_heading_findable() {
-        // A skeleton note (all sections empty): each leaf heading stays findable; the shared "Meeting"
-        // ancestor survives in every leaf's breadcrumb, so no separate ancestor chunk is emitted.
         let md = "# Meeting\n## Agenda\n## Notes\n## Actions\n";
         let c = chunk_markdown("o.md", md);
         assert_eq!(
@@ -674,8 +603,6 @@ mod tests {
         assert_eq!(c.len(), 1, "the ord-0 title preamble must not be emitted");
         assert_eq!(c[0].heading_path, "Title > Section");
         assert!(c[0].body.contains("actual prose"));
-        // The empty "" and "Title" ancestors were dropped (their tokens live in the breadcrumb), so
-        // the surviving chunk is ord 0, not ord 2.
         assert_eq!(c[0].id, sha256_hex(b"t.md#0"));
     }
 
@@ -684,14 +611,11 @@ mod tests {
         let c = chunk_markdown("foo.md", "# Foo\n");
         assert_eq!(c.len(), 1, "a title-only stub must keep exactly one chunk");
         assert_eq!(c[0].heading_path, "Foo");
-        // Fallback body is the leaf heading, not empty — a meaningful embedding, findable by title.
         assert_eq!(c[0].body, "Foo");
     }
 
     #[test]
     fn whitespace_only_body_is_treated_as_empty() {
-        // The section under ## S is only whitespace; it is treated exactly like an empty leaf — kept
-        // as a heading-only chunk whose body is the heading "S", never the whitespace.
         let md = "# T\n## S\n   \n## Real\ncontent\n";
         let c = chunk_markdown("w.md", md);
         assert_eq!(c.len(), 2);
@@ -703,16 +627,12 @@ mod tests {
 
     #[test]
     fn truly_empty_note_yields_no_chunks() {
-        // No heading, no prose: nothing is searchable, so nothing is indexed (no garbage empty-body
-        // vector). index.rs tolerates a zero-chunk note.
         assert!(chunk_markdown("e.md", "").is_empty());
         assert!(chunk_markdown("e.md", "   \n\n \t\n").is_empty());
     }
 
     #[test]
     fn no_emitted_chunk_has_empty_body_the_bodyless_leaf_keeps_its_heading() {
-        // A skeleton with empty sections plus real ones: no chunk has an empty body, ords are dense,
-        // and the bodyless leaf "## Two" survives with its heading as body.
         let md = "# Root\n## One\nfirst\n## Two\n## Three\nthird\n#### inline\n";
         let c = chunk_markdown("s.md", md);
         assert!(c.iter().all(|c| !c.body.trim().is_empty()));
@@ -722,7 +642,6 @@ mod tests {
 
     #[test]
     fn oversize_code_block_stays_in_one_chunk() {
-        // A fenced block well over budget, between prose, must not be split.
         let big_code = (0..400)
             .map(|i| format!("    let v{i} = compute_value({i}) + offset; // line {i}"))
             .collect::<Vec<_>>()
@@ -730,7 +649,6 @@ mod tests {
         let md =
             format!("# Code\n\nbefore the block\n\n```rust\n{big_code}\n```\n\nafter the block\n");
         let c = chunk_markdown("code.md", &md);
-        // Exactly one chunk contains the first and last lines of the block — i.e. it wasn't cut.
         let with_first: Vec<_> = c.iter().filter(|ch| ch.body.contains("let v0 =")).collect();
         assert_eq!(
             with_first.len(),

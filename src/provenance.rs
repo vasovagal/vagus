@@ -1,10 +1,3 @@
-//! Explicit, versioned search-run provenance for presentation ticks (ADR 0021/G25).
-//!
-//! Default search JSON stays the stable Hit array. The tier-2 skill opts into a wrapper carrying one
-//! shared run identity plus per-hit ranks, then returns only the events it actually presented to
-//! `vagus tick --events`. These records are descriptive, selection-biased local user data — never a
-//! replacement for ADR 0024 qrels/eval.
-
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -92,13 +85,12 @@ pub enum Invalid {
     DuplicateFinalRank { rank: usize },
 }
 
-/// Shared identity/context for one explicitly instrumented search invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchRunProvenance {
     pub schema_version: u32,
-    /// Hash over effective pipeline/config and index-shape fields below. Corpus and run outcomes stay
-    /// separate because reports group on corpus too and returned/elided counts naturally vary.
+    // Leaves out the corpus and the run's outcome: reports group on the corpus, and returned counts
+    // vary.
     pub pipeline_id: String,
     pub binary_version: String,
     pub binary_sha256: String,
@@ -118,11 +110,9 @@ pub struct SearchRunProvenance {
     pub rerank_model: String,
     pub rerank_policy: String,
     pub relevance_policy: String,
-    /// Requested per-source depth, requested post-RRF depth, then the actual hydrated fused pool.
     pub source_limit: usize,
     pub fusion_limit: usize,
     pub candidate_pool: usize,
-    /// Number of candidates actually cross-encoder scored.
     pub rerank_cap: usize,
     pub limit: usize,
     pub returned: usize,
@@ -130,7 +120,7 @@ pub struct SearchRunProvenance {
     pub note_level: bool,
     pub metadata_filters: bool,
     pub cwd_scope: bool,
-    /// SHA-256 of normalized exclusion words; raw scope content is never stored.
+    // A hash: the words themselves are never stored.
     pub scope_policy: String,
     pub scope_elided: usize,
     pub index_refresh_requested: bool,
@@ -140,7 +130,7 @@ pub struct SearchRunProvenance {
 
 impl SearchRunProvenance {
     fn identity_material(&self) -> String {
-        // Length-prefix variable strings so no delimiter choice can alias two identities.
+        // Length prefixes, so that no two identities can share a string.
         let mut out = String::new();
         let mut field = |value: &str| {
             out.push_str(&value.len().to_string());
@@ -377,12 +367,10 @@ impl SearchRunProvenance {
     }
 }
 
-/// Per-presented-hit ranks. `rerank_rank` exists only when the cross-encoder actually scored that
-/// candidate; the unscored RRF tail still has an honest `final_rank` but never a fake rerank rank.
+// `rerank_rank` is absent for a hit the cross-encoder never scored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HitRankProvenance {
-    /// Self-verifying binding of this rank tuple to one run, corpus, and returned note path.
     pub event_id: String,
     pub fusion_rank: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -491,8 +479,6 @@ pub struct PresentedEvent {
     pub provenance: HitRankProvenance,
 }
 
-/// Payload accepted by `vagus tick --events`: copy `run` from the instrumented search response and
-/// include only the event objects for notes the agent actually cited.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TickEventBatch {

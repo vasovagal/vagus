@@ -5,6 +5,7 @@ edition = "2024"
 description = "Rust SDK for building vagus plugins (vagus-<name> binaries): event emitter, env accessors, vault-safe note writes"
 license = "MIT"
 repository = "https://github.com/vasovagal/vagus"
+documentation = "https://github.com/vasovagal/vagus/blob/main/docs/plugin-contract.md"
 
 [dependencies]
 vagus-plugin-protocol = { path = "../vagus-plugin-protocol", version = "0.2.0" }

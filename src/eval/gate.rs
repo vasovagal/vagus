@@ -1,5 +1,3 @@
-//! Executable ADR 0025 fusion-promotion gate over two `vagus eval --json` reports.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

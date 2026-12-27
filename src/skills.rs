@@ -1,9 +1,3 @@
-//! Bundled agent skills, embedded at compile time and installable for Claude Code or Codex.
-//!
-//! Each `SKILL.md` is pulled in with `include_str!` (relative to this file), so the skills version
-//! WITH the binary — `brew install vagus && vagus skills install` is the whole setup, no clone, no
-//! symlink. Editing `skills/<name>/SKILL.md` and rebuilding updates the embedded copy.
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -42,8 +36,7 @@ pub struct Skill {
     legacy: Legacy,
 }
 
-// Verified source snapshots from 202b663 (v0.14.1), 1cac509 and e519bf7. Exact bytes,
-// not a generic name or a forgeable source comment, determine migration ownership.
+// Exact bytes decide ownership, not a name or a comment that anyone can write.
 struct Legacy {
     name: &'static str,
     sha256: &'static [&'static str],
@@ -111,11 +104,7 @@ pub const BUNDLED: &[Skill] = &[
     },
 ];
 
-// Verified source snapshots from 202b663 (v0.14.1), 1cac509 and e519bf7. Exact bytes,
-// not a generic name or a forgeable source comment, determine migration ownership.
-
-/// Retire only known regular legacy files, after the replacement skill is installed.
-/// Unknown edits and symlinks (including parents) stay untouched even with --force.
+// Edited files and symlinks stay, even with --force.
 fn retire_legacy(root: &Path, legacy: &Legacy) -> Result<()> {
     let old_name = legacy.name;
     let path = root.join(old_name).join("SKILL.md");
@@ -145,8 +134,8 @@ fn retire_legacy(root: &Path, legacy: &Legacy) -> Result<()> {
         return Ok(());
     }
 
-    // A sibling directory with no SKILL.md files is outside the skills discovery tree.
-    // create_new refuses collisions, including dangling symlinks; no old backup is overwritten.
+    // Skill discovery doesn't read a sibling directory, and `create_new` never overwrites an old
+    // backup.
     let backup_dir = root
         .parent()
         .ok_or(Error::NoParent)?
@@ -173,11 +162,9 @@ fn retire_legacy(root: &Path, legacy: &Legacy) -> Result<()> {
         path.display(),
         backup.display()
     );
-    // Leave the directory and all companion files alone.
     Ok(())
 }
 
-/// Resolve the skills dir: `--dir` override, then the selected agent's config env/default.
 pub fn skills_dir(agent: Agent, override_dir: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(d) = override_dir {
         return Ok(d);
@@ -210,17 +197,11 @@ fn is_symlink(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The `description:` line from a SKILL.md's YAML frontmatter, if any.
 fn description(body: &str) -> Option<&str> {
     body.lines()
         .find_map(|l| l.strip_prefix("description:").map(str::trim))
 }
 
-/// Write the bundled skills into the resolved skills dir.
-///
-/// Per skill (safe + idempotent): a symlinked target is skipped (protects the repo dev symlinks)
-/// unless `--force`; an identical file is left alone; a divergent file is backed up to `SKILL.md.bak`
-/// (unless `--force`) then overwritten; a missing file is created.
 pub fn install(agent: Agent, override_dir: Option<PathBuf>, force: bool) -> Result<()> {
     let root = std::path::absolute(skills_dir(agent, override_dir)?)?;
     println!(
@@ -239,7 +220,7 @@ pub fn install(agent: Agent, override_dir: Option<PathBuf>, force: bool) -> Resu
                 println!("  skipped (symlink)  {}", sdir.display());
                 continue;
             }
-            // --force: replace the symlink with a real install (unlink, don't follow into the target).
+            // Unlinked, never followed into its target.
             if is_symlink(&sdir) {
                 std::fs::remove_file(&sdir).map_err(at("replacing symlink", &sdir))?;
             } else {
@@ -271,7 +252,6 @@ pub fn install(agent: Agent, override_dir: Option<PathBuf>, force: bool) -> Resu
     Ok(())
 }
 
-/// List the bundled skills + their install status in the selected agent's default skills dir.
 pub fn list(agent: Agent) -> Result<()> {
     let root = skills_dir(agent, None)?;
     println!(
@@ -526,8 +506,6 @@ mod tests {
                 s.name
             );
         }
-        // The search skill must record usage ticks (ADR 0021) — a `tick` command rename without a
-        // SKILL.md update fails here at build time.
         let search = BUNDLED.iter().find(|s| s.name == "vagus-search").unwrap();
         assert!(
             search.body.contains("--tick-provenance"),

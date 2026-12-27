@@ -1,11 +1,3 @@
-//! Local ONNX embeddings via fastembed (EmbeddingGemma-300M, 768-dim, 2048-token context).
-//!
-//! Guardrail G10: the cache dir is set EXPLICITLY (fastembed otherwise defaults to
-//! `./.fastembed_cache` in the CWD). Guardrail G9: EmbeddingGemma is prompt-templated — queries and
-//! documents each get a *different* instruction prefix (fastembed does NOT apply these itself, so we
-//! prepend them here; don't double-prefix). Vectors are L2-normalized so cosine == dot product (G7).
-//! Guardrail G4: every input that shapes a stored document vector lives in [`DOC_RECIPE`].
-
 use std::path::Path;
 
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
@@ -20,27 +12,19 @@ pub struct Error(Box<dyn std::error::Error + Send + Sync>);
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// EmbeddingGemma's retrieval-query prompt (the model was trained with task-typed prefixes). Query
-/// vectors are computed per search and never stored, so this is not part of [`DocRecipe`]: changing
-/// it needs no reindex.
+// fastembed doesn't apply EmbeddingGemma's prompts itself; this one is never stored, so changing it
+// needs no reindex.
 const GEMMA_QUERY_PREFIX: &str = "task: search result | query: ";
 
-/// Every input that shapes a stored document vector. The embedder reads its settings from
-/// [`DOC_RECIPE`], and the index pins [`DocRecipe::identity`] as `meta.embed_recipe` (G4). Editing
-/// any of them makes incremental runs refuse until `vagus reindex` instead of mixing old and new
-/// vectors. Bump `CHUNK_VERSION` in the same change to make that reindex automatic.
+// Editing a value makes incremental runs refuse until `vagus reindex`; bump `CHUNK_VERSION` with it
+// to make that automatic.
 pub struct DocRecipe {
-    /// Model id, also pinned on its own as `embed_model`.
     pub model_id: &'static str,
-    /// The fastembed variant: which ONNX weights, tokenizer, and pooling run.
     pub model: EmbeddingModel,
     pub dims: usize,
-    /// EmbeddingGemma's title-less passage prompt, prepended to every chunk body (G9).
     pub prefix: &'static str,
-    /// Token limit per document. fastembed defaults to 512; EmbeddingGemma's context window is
-    /// 2048, and the chunker targets well under it (G20).
+    // fastembed's default is 512.
     pub max_length: usize,
-    /// L2-normalize so cosine == dot product (G7).
     pub l2_normalize: bool,
 }
 
@@ -53,10 +37,7 @@ pub const DOC_RECIPE: DocRecipe = DocRecipe {
     l2_normalize: true,
 };
 
-/// The recipe behind every index pinned before `embed_recipe` existed: vagus 0.13.1 and earlier,
-/// whose prefix, length, and normalization are unchanged since EmbeddingGemma landed in 0.2.0.
-/// Frozen: an index with no stored recipe is compared as this one, so it still refuses once
-/// [`DOC_RECIPE`] moves.
+// Frozen: an index with no stored recipe was built by this one.
 pub const PRE_PINNING_RECIPE: DocRecipe = DocRecipe {
     model_id: "google/embeddinggemma-300m",
     model: EmbeddingModel::EmbeddingGemma300M,
@@ -67,8 +48,8 @@ pub const PRE_PINNING_RECIPE: DocRecipe = DocRecipe {
 };
 
 impl DocRecipe {
-    /// The pinned form. Destructured without `..`, so a new field doesn't compile until it is part
-    /// of the identity. Reformatting this string changes every pinned value and forces a reindex.
+    // Destructured without `..` so that a new field can't be left out; reformatting the string
+    // forces a reindex.
     pub fn identity(&self) -> String {
         let Self {
             model_id,
@@ -98,7 +79,6 @@ impl Embedder {
         Ok(Self { model })
     }
 
-    /// Embed document chunk bodies under [`DOC_RECIPE`].
     pub fn embed_documents(&mut self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let DocRecipe {
             prefix,
@@ -118,7 +98,6 @@ impl Embedder {
         Ok(out)
     }
 
-    /// Embed a query with the retrieval prefix, L2-normalized.
     pub fn embed_query(&mut self, text: &str) -> Result<Vec<f32>> {
         let q = format!("{GEMMA_QUERY_PREFIX}{text}");
         let mut out = self
@@ -133,7 +112,6 @@ impl Embedder {
     }
 }
 
-/// In-place L2 normalization.
 pub fn normalize(v: &mut [f32]) {
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 0.0 {
@@ -182,8 +160,6 @@ mod tests {
 
     #[test]
     fn changing_only_the_query_prefix_leaves_the_recipe_alone() {
-        // The identity is exactly the document-side inputs. The query prompt is not among them, so
-        // editing it changes neither this string nor any pinned index.
         assert_eq!(
             DOC_RECIPE.identity(),
             r#"google/embeddinggemma-300m (EmbeddingGemma300M) dims=768 max_length=2048 l2_normalize=true prefix="title: none | text: ""#

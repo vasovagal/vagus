@@ -1,16 +1,3 @@
-//! Retrieval-quality evaluation (`vagus eval`; ADR 0024 / G27).
-//!
-//! The harness scores a fixed, already-built local index against vault-specific JSONL qrels. It is
-//! deliberately **exhaustive pre-tidy**: it calls [`search::query`] directly, so ADR 0023's adaptive
-//! presentation cutoff cannot make a fusion experiment look better by returning fewer notes. Reports
-//! pin the labels, corpus-content fingerprint, index/model identities, exact/ANN backend, and search
-//! options needed to compare runs. Top-score summaries are diagnostics within one identical config,
-//! never calibrated probabilities.
-//!
-//! This is a batch/offline command. Vector and reranked modes currently load their local model(s) per
-//! query through the shared search API; no network or background process is introduced. The sibling
-//! `eval-gate` command implements ADR 0025's fixed, paired fusion-promotion contract.
-
 use std::collections::{HashMap, HashSet};
 use std::num::ParseIntError;
 use std::path::{Component, Path, PathBuf};
@@ -131,16 +118,12 @@ pub struct EvalArgs {
     pub json: bool,
 }
 
-// --- label file --------------------------------------------------------------------------------
-
-/// One parsed qrel line. Positive grades live in `relevant`; `judged_paths` also retains grade-zero
-/// entries so a stale/typoed path is never silently treated as a retrieval miss.
+// Grade-zero paths stay in `judged_paths`, so that a stale path isn't read as a retrieval miss.
 struct Label {
     query: String,
     cohort: Option<String>,
     relevant: HashMap<String, u8>,
     judged_paths: Vec<String>,
-    /// True when this positive query used the graded-object form; only those lines define nDCG.
     has_grades: bool,
 }
 
@@ -154,10 +137,8 @@ impl Label {
 #[serde(deny_unknown_fields)]
 struct RawLabel {
     query: String,
-    /// Optional for exploratory eval; ADR 0025's promotion gate requires a non-empty cohort on every
-    /// positive query so one query family cannot hide another's regression.
     cohort: Option<String>,
-    // Missing/misspelled `relevant` is a hard error. A negative probe must explicitly use `[]`.
+    // No default: a negative probe has to say `[]`.
     relevant: Vec<RawRelevant>,
 }
 
@@ -168,8 +149,6 @@ struct RawGraded {
     grade: u8,
 }
 
-/// A bare path has grade 1. In the object form, grade 0 means judged non-relevant and 1–3 means
-/// relevant. Unknown object keys are rejected by `RawGraded` rather than ignored.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawRelevant {
@@ -243,8 +222,6 @@ fn parse_label(line: &str) -> std::result::Result<Label, LabelError> {
     })
 }
 
-/// Parse JSONL labels. Blank lines are skipped; errors name the one-based line. An empty file and
-/// duplicate query strings are rejected so an accidental sample change cannot fabricate an average.
 fn parse_labels(content: &str) -> Result<Vec<Label>> {
     let mut out = Vec::new();
     let mut queries = HashSet::new();
@@ -295,13 +272,10 @@ fn validate_qrel_paths(
     Ok(())
 }
 
-// --- metrics (model-free CI regression lock) ---------------------------------------------------
-//
-// The sole runner uses note-level results (one path per result). A future chunk-level caller must
-// deduplicate paths first or precision/nDCG can be overstated.
+// These expect one result a note: chunk results need deduplicating first, or precision and nDCG are
+// overstated.
 
-/// Standard precision@k: relevant notes in the first k positions divided by the requested k. An
-/// under-filled result set is therefore penalized rather than rewarded.
+// Divides by the requested k, so a short result list is penalized.
 fn precision_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: usize) -> f64 {
     debug_assert!(k > 0);
     let hits = ranked
@@ -324,7 +298,6 @@ fn recall_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: usize) -> f
     hits as f64 / relevant.len() as f64
 }
 
-/// Reciprocal rank truncated at k (RR@k): zero when the first k notes contain no relevant path.
 fn reciprocal_rank_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: usize) -> f64 {
     ranked
         .iter()
@@ -333,7 +306,6 @@ fn reciprocal_rank_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: us
         .map_or(0.0, |i| 1.0 / (i as f64 + 1.0))
 }
 
-/// DCG over rank-ordered grades: Σ (2^grade − 1) / log2(rank+1), rank one-based.
 fn dcg(grades: &[u8]) -> f64 {
     grades
         .iter()
@@ -359,20 +331,16 @@ fn ndcg_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: usize) -> f64
     }
 }
 
-// --- stable report -----------------------------------------------------------------------------
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueryReport {
     query: String,
     cohort: Option<String>,
     is_negative: bool,
-    /// `null` on a negative probe: no positive relevant set exists, so P/R/RR/nDCG are undefined.
     precision_at_k: Option<f64>,
     recall_at_k: Option<f64>,
     reciprocal_rank_at_k: Option<f64>,
     ndcg_at_k: Option<f64>,
-    /// Mode-specific diagnostic, `null` when retrieval returned no hit. Not a calibrated probability.
     top_score: Option<f64>,
     returned: usize,
     ranked: Vec<String>,
@@ -392,7 +360,6 @@ struct Aggregate {
     n_graded: usize,
     n_positive_with_top_score: usize,
     n_negative_with_top_score: usize,
-    /// Diagnostics are defined only when every query in that non-empty cohort returned a finite hit.
     mean_top_score_positive: Option<f64>,
     mean_top_score_negative: Option<f64>,
     top_score_delta: Option<f64>,
@@ -631,8 +598,7 @@ fn evaluate(cfg: &Config, label_content: &str, args: &EvalArgs) -> Result<EvalRe
         fusion_policy: fusion_policy.to_owned(),
         fusion_candidate_pool: fusion_candidate_pool.to_owned(),
         rerank,
-        // Keep schema 2 while making the exact input policy self-describing in its existing field.
-        // The fusion gate compares this value, so unlike contexts cannot be mistaken as comparable.
+        // Names the exact input policy, so that the gate refuses to compare unlike contexts.
         rerank_policy: if rerank {
             rerank::policy_id(rerank_context)?
         } else {
@@ -660,6 +626,7 @@ fn evaluate(cfg: &Config, label_content: &str, args: &EvalArgs) -> Result<EvalRe
     let scope = Scope::none();
     let mut reports = Vec::with_capacity(labels.len());
     for label in &labels {
+        // Not `search::run`: its tidy cutoff would flatter an experiment for returning fewer notes.
         let hits = search::query(
             cfg,
             &Query {
@@ -688,8 +655,7 @@ fn evaluate(cfg: &Config, label_content: &str, args: &EvalArgs) -> Result<EvalRe
         reports.push(score_query(label, ranked, top_score, k));
     }
 
-    // There is intentionally no daemon, but another shell could run `vagus index` during a long
-    // model-backed eval. Re-fingerprint after all queries and refuse a mixed-generation report.
+    // Another shell may have run `vagus index` during a long evaluation.
     let final_db = Db::open(&cfg.db_path())?;
     let final_files = final_db.existing_files()?;
     let final_snapshot = index_snapshot(&final_db, &final_files)?;
@@ -705,8 +671,6 @@ fn evaluate(cfg: &Config, label_content: &str, args: &EvalArgs) -> Result<EvalRe
     })
 }
 
-/// Score the current index and print either the stable JSON report or a human table. This command
-/// never refreshes the index; run `vagus index` explicitly before taking a baseline.
 pub fn run(cfg: &Config, args: &EvalArgs) -> Result<()> {
     let labels = &args.labels;
     let content = std::fs::read_to_string(labels).map_err(at("reading label file", labels))?;
@@ -719,7 +683,6 @@ pub fn run(cfg: &Config, args: &EvalArgs) -> Result<()> {
     Ok(())
 }
 
-/// Compare two schema-compatible `vagus eval --json` reports under ADR 0025's fixed promotion gate.
 pub fn run_gate(baseline: &Path, candidate: &Path, json: bool) -> Result<()> {
     Ok(gate::run(baseline, candidate, json)?)
 }

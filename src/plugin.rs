@@ -1,8 +1,3 @@
-//! External `vagus-<name>` plugin dispatch + discovery.
-//!
-//! Core spawns `vagus-<name>` as a child, streams its NDJSON events from stdout, renders progress to
-//! stderr, and indexes whatever notes it wrote. See `docs/plugin-contract.md` and ADRs 0010/0011.
-
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
@@ -53,7 +48,6 @@ impl Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// Dispatch `vagus <name> <rest…>` to `vagus-<name>` on `$PATH` (child + NDJSON event stream).
 pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
     let (name, rest) = argv.split_first().ok_or(Error::EmptyInvocation)?;
     let name = name.to_string_lossy();
@@ -104,7 +98,6 @@ pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
                 Some(t) => relay(&mut err, format_args!("  [{done}/{t}] {msg}")),
                 None => relay(&mut err, format_args!("  [{done}] {msg}")),
             },
-            // Any note (write/append/delete) means the vault changed → an index pass is warranted.
             Some(Event::Note { .. }) => saw_note = true,
             Some(Event::Result {
                 ok,
@@ -116,7 +109,7 @@ pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
                 result_summary = summary;
                 no_index = ni;
             }
-            // Not a known event → echo verbatim (lets a text-only plugin work unchanged).
+            // A line that isn't an event is echoed, so that a text-only plugin works unchanged.
             None => relay(&mut out, format_args!("{line}")),
         }
     }
@@ -126,7 +119,6 @@ pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
         Err(source) => return Err(Error::Wait { bin, source }),
     };
     if !status.success() {
-        // Propagate the plugin's own exit code.
         std::process::exit(status.code().unwrap_or(1));
     }
     if !result_ok {
@@ -137,7 +129,6 @@ pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
         relay(&mut err, format_args!("{name}: {s}"));
     }
 
-    // Core-side indexing: the plugin emits `note` events and never re-enters vagus itself.
     if saw_note && !no_index {
         let stats = index::run(cfg, index::IndexMode::AutoRefresh)?;
         if !stats.deferred {
@@ -164,7 +155,7 @@ fn export_env(cmd: &mut Command, cfg: &Config) {
     }
     cmd.env(proto::ENV_VAULT, &cfg.vault);
     cmd.env(proto::ENV_DATA_DIR, &cfg.data_dir);
-    // XDG-style, to match vagus core's own data dir (~/.local/share even on macOS).
+    // XDG even on macOS, like vagus's own data directory.
     let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")));
@@ -176,8 +167,7 @@ fn export_env(cmd: &mut Command, cfg: &Config) {
     cmd.env(proto::ENV_CONTRACT, proto::CONTRACT_VERSION.to_string());
 }
 
-/// `vagus plugins`: list discovered `vagus-*` executables on `$PATH`. `builtins` is used to flag
-/// plugins that are shadowed by a builtin subcommand (clap matches builtins first).
+// clap matches builtins first, so a plugin with the same name is shadowed.
 pub fn list(builtins: &[String]) {
     let found = discover();
     if found.is_empty() {
@@ -205,8 +195,7 @@ struct Plugin {
 }
 
 impl Plugin {
-    /// Best-effort one-liner via the `__describe` convention. A misbehaving plugin just yields no
-    /// description (no timeout in v1 — plugins are expected to answer instantly).
+    // No timeout: a plugin is expected to answer at once.
     fn describe(&self) -> Option<String> {
         let out = Command::new(&self.path)
             .arg(proto::DESCRIBE_SUBCOMMAND)
@@ -225,7 +214,6 @@ impl Plugin {
     }
 }
 
-/// Every `vagus-<name>` executable on `$PATH`, first-on-PATH winning, sorted by name.
 fn discover() -> Vec<Plugin> {
     let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
     let Some(path) = std::env::var_os("PATH") else {
@@ -241,7 +229,7 @@ fn discover() -> Vec<Plugin> {
             let Some(name) = fname.strip_prefix("vagus-") else {
                 continue;
             };
-            // Skip build artifacts like `vagus-slack.d` and the empty case.
+            // Skips build artifacts such as `vagus-slack.d`.
             if name.is_empty() || name.contains('.') {
                 continue;
             }

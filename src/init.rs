@@ -1,10 +1,3 @@
-//! `vagus init` — explicit, fail-closed PARA vault setup.
-//!
-//! `--icloud` creates/uses the fixed iCloud Drive `Brain` directory and places a friendly symlink at
-//! the configured vault path. Every source/target identity and occupancy check happens before mutation.
-//! Existing notes are never moved or deleted: an occupied local vault receives conflict-safe manual
-//! migration guidance, while only an exactly recognized empty PARA skeleton may be removed (G1/G3/G15).
-
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -79,7 +72,6 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// The fixed PARA layout (guardrail G15).
 pub const PARA_DIRS: [&str; 5] = [
     "00-Inbox",
     "10-Projects",
@@ -135,8 +127,6 @@ next:
     Ok(())
 }
 
-/// Create (or complete) the vault as a plain directory. A valid directory symlink is allowed; a
-/// broken link or any non-directory is rejected without mutation.
 fn init_local(vault: &Path) -> Result<()> {
     match fs::symlink_metadata(vault) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -154,11 +144,8 @@ fn init_local(vault: &Path) -> Result<()> {
     ensure_para(vault)
 }
 
-/// Point `vault` at `target` without ever moving existing notes. The target is not created until all
-/// source/target identity and occupancy checks pass.
 fn link_vault(vault: &Path, target: &Path) -> Result<()> {
-    // Handle symlinks before generic canonical resolution so an idempotent but temporarily dangling
-    // link can be repaired by creating its intended iCloud target.
+    // Before any canonicalizing, so that a dangling link can be repaired by creating its target.
     if let Ok(meta) = fs::symlink_metadata(vault)
         && meta.file_type().is_symlink()
     {
@@ -180,8 +167,7 @@ fn link_vault(vault: &Path, target: &Path) -> Result<()> {
     let resolved_vault = path_safety::resolve(vault)?;
     let resolved_target = path_safety::resolve(target)?;
     if resolved_vault == resolved_target {
-        // `VAGUS_VAULT` already names the iCloud Brain directory: initialize in place, never create a
-        // self-referential symlink.
+        // The vault is already the iCloud folder: never link it to itself.
         validate_target(target)?;
         ensure_para(target)?;
         return Ok(());
@@ -208,8 +194,8 @@ fn link_vault(vault: &Path, target: &Path) -> Result<()> {
         });
     }
 
-    // Mutation begins only after the complete preflight above. Create/complete the target first, so
-    // even a later symlink failure leaves the intended empty iCloud skeleton available for retry.
+    // Nothing has changed until here; the target goes first, so that a failed symlink can be
+    // retried.
     ensure_para(target)?;
     if source_state == SourceState::DisposableParaSkeleton {
         remove_disposable_skeleton(vault)?;
@@ -228,8 +214,6 @@ fn link_vault(vault: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Target may be missing or a real directory. A symlink, file, special entry, or unreadable directory
-/// is rejected before mutation. Reading the directory also makes traversal/permission errors fatal.
 fn validate_target(target: &Path) -> Result<()> {
     match fs::symlink_metadata(target) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -239,7 +223,7 @@ fn validate_target(target: &Path) -> Result<()> {
         }
         Ok(meta) if !meta.is_dir() => Err(Error::TargetNotADirectory(target.to_path_buf())),
         Ok(_) => {
-            // Do not flatten errors. Existing contents are preserved; this is a readability preflight.
+            // An unreadable target must stop the setup here.
             let entries = fs::read_dir(target).map_err(at("inspecting", &target))?;
             for entry in entries {
                 entry.map_err(at("reading", &target))?;
@@ -249,8 +233,7 @@ fn validate_target(target: &Path) -> Result<()> {
     }
 }
 
-/// Missing, an exactly disposable empty PARA skeleton, or occupied. Anything unfamiliar—including a
-/// symlink/special entry, an extra directory, or any child inside a PARA directory—is occupied.
+// Anything unfamiliar counts as occupied.
 fn inspect_source(vault: &Path) -> Result<SourceState> {
     let meta = match fs::symlink_metadata(vault) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SourceState::Missing),
@@ -281,8 +264,7 @@ fn inspect_source(vault: &Path) -> Result<SourceState> {
     Ok(SourceState::DisposableParaSkeleton)
 }
 
-/// Remove only a skeleton that still passes the strict inspection. Every operation is non-recursive;
-/// a concurrent/unexpected entry makes `remove_dir` fail rather than deleting it.
+// Never recursive: an unexpected entry makes `remove_dir` fail instead of being deleted.
 fn remove_disposable_skeleton(vault: &Path) -> Result<()> {
     if inspect_source(vault)? != SourceState::DisposableParaSkeleton {
         return Err(Error::ChangedDuringSetup(vault.to_path_buf()));
@@ -298,7 +280,6 @@ fn remove_disposable_skeleton(vault: &Path) -> Result<()> {
     Ok(fs::remove_dir(vault).map_err(at("removing empty", vault))?)
 }
 
-/// Create the PARA folders under `root` (idempotent).
 fn ensure_para(root: &Path) -> Result<()> {
     match fs::symlink_metadata(root) {
         Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => {
@@ -318,7 +299,6 @@ fn ensure_para(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Where the vault lives inside iCloud Drive.
 fn icloud_drive_dir(home: &Path) -> PathBuf {
     home.join("Library/Mobile Documents/com~apple~CloudDocs")
 }

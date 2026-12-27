@@ -1,10 +1,3 @@
-//! vagus — local-first PARA second brain: a hybrid-search CLI over a plain-Markdown vault.
-//!
-//! See `design/` and `CLAUDE.md` for the hard invariants. In particular: only Markdown lives in the
-//! iCloud vault; the index/DB/model-cache live outside iCloud and are a rebuildable cache — except
-//! the `ticks` counters and explicit `tick_runs`/`tick_events` presentation provenance in meta.db,
-//! which are local user data (ADR 0021/G25).
-
 mod chunk;
 mod config;
 mod db;
@@ -339,7 +332,7 @@ fn main() -> ExitCode {
     let Err(error) = run_cli() else {
         return ExitCode::SUCCESS;
     };
-    // A Ctrl-C'd index run already committed its progress; say how to resume and exit like SIGINT.
+    // The interrupted run committed its progress, so this exits as SIGINT would.
     if let Some(stopped) = error.interrupted() {
         eprintln!("vagus: {stopped}");
         return ExitCode::from(130);
@@ -348,8 +341,8 @@ fn main() -> ExitCode {
     ExitCode::FAILURE
 }
 
-// Every command that may open or create derived data enforces G1 first. Doctor loads the config
-// without this check, so that it can print a diagnostic instead of failing before its report.
+// Every command that opens or creates derived data loads its config here; doctor doesn't, so that
+// it can print a diagnosis.
 fn checked_config() -> Result<Config> {
     let cfg = Config::load()?;
     cfg.validate_storage_separation()?;
@@ -358,7 +351,6 @@ fn checked_config() -> Result<Config> {
 
 fn run_cli() -> Result<()> {
     match Cli::parse().command {
-        // Pure report comparison: no vault/config/model/index is needed or touched.
         Command::EvalGate {
             baseline,
             candidate,
@@ -556,8 +548,8 @@ fn cmd_doctor(cfg: &Config, fetch_models: bool) -> Result<()> {
             }
         }
     } else {
-        // Presence-only checks are deliberately pure filesystem reads. Never call fastembed model
-        // constructors here: even a partial cache can make those constructors access the network.
+        // Looks at files only: fastembed's constructors can reach the network even with a partial
+        // cache.
         report_cache_state(
             "embedder model",
             &cfg.cache_dir,
@@ -584,8 +576,8 @@ fn cmd_doctor(cfg: &Config, fetch_models: bool) -> Result<()> {
         embedded == chunks,
         &format!("{files} files, {chunks} chunks, {embedded} embedded"),
     );
-    // G5/ADR 0029: every chunk needs its BM25 doc. A killed pre-checkpoint run left whole notes
-    // embedded but missing from tantivy while every other line read [ok].
+    // A killed run can leave whole notes embedded but missing from tantivy while every other line
+    // reads [ok].
     let running = index::run_in_progress(cfg);
     let in_flight = if running {
         " (an index run is in progress)"
@@ -850,7 +842,6 @@ fn validate_reranker(cache_dir: &Path) -> std::result::Result<String, ModelError
     Ok("jina-reranker-v1-turbo-en — downloaded, loaded, and verified".into())
 }
 
-/// Total file count + bytes per file extension under `root` (recursive).
 fn dir_size_by_ext(root: &Path) -> BTreeMap<String, (u64, u64)> {
     let mut map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for e in walkdir::WalkDir::new(root).into_iter().flatten() {
@@ -907,8 +898,7 @@ fn cmd_reindex(cfg: &Config, since: Option<&util::SinceDuration>) -> Result<()> 
     let cutoff = spec.cutoff();
     let stats = index::run(cfg, index::IndexMode::Since { cutoff })?;
     if stats.full_reindex {
-        // A chunk-format mismatch cannot be repaired partially (G4), so the existing auto-reindex
-        // upgrades the requested window to the mandatory full rebuild and says so on stderr.
+        // A chunk-format change can't be repaired partially, so the window became a full rebuild.
         println!(
             "reindex (full): {} new, {} changed, {} unchanged, {} removed",
             stats.new, stats.changed, stats.unchanged, stats.removed

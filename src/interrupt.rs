@@ -1,17 +1,8 @@
-//! Graceful Ctrl-C for index runs (ADR 0029).
-//!
-//! While an index run is active, the first SIGINT only raises a flag the run checks between files: it
-//! finishes the current file, commits a checkpoint, and returns `index::Interrupted` with a resume
-//! hint. A second SIGINT exits at once; the uncommitted batch is redone by the next run. Outside an
-//! index run the handler restores the default disposition and re-raises, so Ctrl-C during the rest of
-//! `vagus search` (or any other command) still terminates the process exactly as before.
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Held for the duration of one index run.
 pub struct Guard(());
 
 impl Guard {
@@ -27,7 +18,6 @@ impl Guard {
         Guard(())
     }
 
-    /// True once Ctrl-C has been pressed during this run.
     pub fn requested(&self) -> bool {
         REQUESTED.load(Ordering::SeqCst)
     }
@@ -51,8 +41,7 @@ fn install_handler() {
         libc::sigemptyset(&mut action.sa_mask);
         let mut previous: libc::sigaction = std::mem::zeroed();
         libc::sigaction(libc::SIGINT, &action, &mut previous);
-        // A parent that ignores SIGINT (a background job without job control, nohup) meant it:
-        // put the ignore back rather than making the process killable by Ctrl-C.
+        // A parent that ignores SIGINT, such as nohup, meant it.
         if previous.sa_sigaction == libc::SIG_IGN {
             libc::sigaction(libc::SIGINT, &previous, std::ptr::null_mut());
         }
@@ -72,8 +61,7 @@ extern "C" fn on_sigint(_signal: libc::c_int) {
         }
     }
     if ACTIVE.load(Ordering::SeqCst) == 0 {
-        // Not indexing: behave exactly like the default disposition. The re-raised signal stays
-        // pending until this handler returns, then terminates the process.
+        // The re-raised signal stays pending until this handler returns, then ends the process.
         #[expect(unsafe_code, reason = "std has no signal API")]
         // SAFETY: signal(2) and raise(3) are async-signal-safe.
         unsafe {
