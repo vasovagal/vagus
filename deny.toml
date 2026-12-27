@@ -1,0 +1,43 @@
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0367", reason = "zip comes with candle-core 0.10, which uses it for PyTorch files; vagus loads only GGUF" },
+  { id = "RUSTSEC-2026-0368", reason = "same zip" },
+  { id = "RUSTSEC-2026-0369", reason = "same zip" },
+  { id = "RUSTSEC-2026-0429", reason = "same zip" },
+  { id = "RUSTSEC-2026-0545", reason = "same zip" },
+  { id = "RUSTSEC-2026-0546", reason = "same zip" },
+  { id = "RUSTSEC-2026-0547", reason = "same zip" },
+  { id = "RUSTSEC-2026-0548", reason = "same zip" },
+  { id = "RUSTSEC-2026-0414", reason = "vagus parses without ENABLE_WIKILINKS; a pulldown-cmark bump can move chunk boundaries, so it needs a CHUNK_VERSION decision" },
+  { id = "RUSTSEC-2026-0433", reason = "same as RUSTSEC-2026-0414" },
+  { id = "RUSTSEC-2026-0459", reason = "vagus opens only the meta.db it wrote itself; fixed by rusqlite 0.41" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no vulnerability; vagus uses it for local dates only" },
+]
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "NCSA",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
