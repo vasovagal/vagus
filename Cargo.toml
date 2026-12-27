@@ -54,7 +54,7 @@ tantivy = "0.26.1"
 # Cargo.lock also pins the transitive `numkong`. Re-verify the artifact with `otool -L`/`ldd` (G13).
 usearch = "=2.25.3"
 terminal_size = "0.4"
-walkdir = "2.5.0"
+walkdir = "3.0.0"
 # tier-1 local generative rewriter (ADR 0016), behind the `generate` feature. CPU by default (no
 # ort/onnxruntime conflict; self-contained binary preserved — G13); macOS additionally enables the
 # Metal GPU backend below. hf-hub/tokenizers are pinned to fastembed's lines (0.5 / 0.22) so Cargo
