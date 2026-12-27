@@ -121,7 +121,7 @@ jobs:
           ssh-key: ${{ secrets.LANDING_PAGE_DEPLOY_KEY }}
 
       - name: Set up Node for landing-page checks
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -167,7 +167,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: VERSION="$VERSION" scripts/render-formula.sh > "$RUNNER_TEMP/vagus.rb"
       # Only the shared tap has installation access; mint after validation and rendering.
-      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         if: steps.gate.outputs.stable == 'true'
         id: app
         with:
