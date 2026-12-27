@@ -1,22 +1,111 @@
-//! `vagus vectors export`: coherent dump of the embedding matrix for offline analysis.
-//!
-//! Writes three files into an explicit `--out`: the vector matrix (`vectors.npy`, NumPy v1.0 C-order
-//! f32, or raw LE f32 `vectors.f32` with `--format f32`), `meta.jsonl` (one row per matrix row, same
-//! order), and `manifest.json` (embedding identity + shape). SQLite rows and identity are read from one
-//! transaction and streamed through fresh staging files. The manifest is published last as the
-//! completion marker. Output paths are resolved fail-closed and may never enter the Markdown vault
-//! (G1). Instrumentation only — no embed/index/RRF change, so no new ADR.
-
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
+use std::num::{ParseIntError, TryFromIntError};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
+use thiserror::Error;
 
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{self, Db};
+use crate::path_error::{PathError, at};
+use crate::path_safety;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("resolving current directory")]
+    CurrentDir(#[source] io::Error),
+    #[error("could not allocate a fresh export staging directory")]
+    NoStagingDir,
+    #[error("--out {} has no parent directory", .0.display())]
+    NoParent(PathBuf),
+    #[error("refusing to use a filesystem root as --out")]
+    FilesystemRoot,
+    #[error("--out {} is a symlink; choose a real directory", .0.display())]
+    Symlink(PathBuf),
+    #[error("--out {} exists and is not a directory", .0.display())]
+    ExistingFile(PathBuf),
+    #[error("--out {} is not empty; pass --force to overwrite", .0.display())]
+    NotEmpty(PathBuf),
+    #[error(
+        "--out {} is inside the vault ({}) — G1: the vault holds Markdown only",
+        out.display(),
+        vault.display()
+    )]
+    InsideVault { out: PathBuf, vault: PathBuf },
+    #[error(
+        "--out resolved differently after creating its parent ({} -> {})",
+        out.display(),
+        now.display()
+    )]
+    MovedWhileCreating { out: PathBuf, now: PathBuf },
+    #[error(
+        "--out changed while exporting ({} -> {}); refusing to publish",
+        out.display(),
+        now.display()
+    )]
+    MovedWhileExporting { out: PathBuf, now: PathBuf },
+    #[error("--out {} became a symlink; refusing to publish", .0.display())]
+    BecameSymlink(PathBuf),
+    #[error("--out {} is not a directory", .0.display())]
+    NotADirectory(PathBuf),
+    #[error("--out {} became non-empty; pass --force to overwrite", .0.display())]
+    BecameNonEmpty(PathBuf),
+    #[error("refusing to replace directory artifact {}", .0.display())]
+    DirectoryArtifact(PathBuf),
+    #[error("publishing {} -> {}", from.display(), to.display())]
+    Publish {
+        from: PathBuf,
+        to: PathBuf,
+        source: io::Error,
+    },
+    #[error("starting export read transaction")]
+    Begin(#[source] rusqlite::Error),
+    #[error("finishing export read transaction")]
+    Finish(#[source] rusqlite::Error),
+    #[error("embedding identity is not pinned — run `vagus reindex`")]
+    IdentityNotPinned,
+    #[error("invalid pinned embed_dims {raw:?}; reindex")]
+    InvalidDims { raw: String, source: ParseIntError },
+    #[error("nothing embedded and no embedding dimensions pinned — run `vagus reindex`")]
+    DimsNotPinned,
+    #[error("pinned embed_dims is zero; reindex")]
+    ZeroDims,
+    #[error("pinned embed_dims is too large")]
+    DimsTooLarge,
+    #[error("negative embedded row count")]
+    NegativeRowCount(#[source] TryFromIntError),
+    #[error("negative chunk body length")]
+    NegativeBodyLength(#[source] TryFromIntError),
+    #[error(
+        "chunk {chunk_id} has a {found}-byte embedding, expected {expected} (dims {dims}) — DB embedding space is inconsistent (G4); reindex"
+    )]
+    EmbeddingSize {
+        chunk_id: String,
+        found: usize,
+        expected: usize,
+        dims: usize,
+    },
+    #[error("snapshot row count changed unexpectedly: counted {counted}, streamed {streamed}")]
+    RowCountChanged { counted: usize, streamed: usize },
+    #[error(transparent)]
+    Safety(#[from] path_safety::Error),
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Integer(#[from] TryFromIntError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ExportFormat {
@@ -42,7 +131,6 @@ impl ExportFormat {
     }
 }
 
-/// `manifest.json`: the embedding space (G4 identity) + array shape a consumer needs.
 #[derive(Serialize)]
 struct Manifest<'a> {
     embed_model: &'a str,
@@ -55,7 +143,6 @@ struct Manifest<'a> {
     format: &'a str,
 }
 
-/// One `meta.jsonl` line, in matrix-row order.
 #[derive(Serialize)]
 struct MetaRow<'a> {
     i: usize,
@@ -69,7 +156,6 @@ struct MetaRow<'a> {
     vec_key: Option<u64>,
 }
 
-/// Stable `--json` summary (one object).
 #[derive(Serialize)]
 struct Summary<'a> {
     out: String,
@@ -88,8 +174,6 @@ struct Snapshot {
     skipped: i64,
 }
 
-/// Fresh sibling staging directory. It is removed on every error path; successful publication either
-/// renames it into place or disarms cleanup after moving all payloads out.
 struct StageDir {
     path: PathBuf,
     cleanup: bool,
@@ -110,10 +194,10 @@ impl StageDir {
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+                Err(e) => return Err(at("creating", &path)(e).into()),
             }
         }
-        bail!("could not allocate a fresh export staging directory")
+        Err(Error::NoStagingDir)
     }
 
     fn disarm(&mut self) {
@@ -123,8 +207,13 @@ impl StageDir {
 
 impl Drop for StageDir {
     fn drop(&mut self) {
-        if self.cleanup {
-            let _ = fs::remove_dir_all(&self.path);
+        if self.cleanup
+            && let Err(error) = fs::remove_dir_all(&self.path)
+        {
+            eprintln!(
+                "vagus: could not remove staging directory {}: {error}",
+                self.path.display()
+            );
         }
     }
 }
@@ -136,26 +225,19 @@ pub fn export(
     force: bool,
     json: bool,
 ) -> Result<()> {
-    let cwd = std::env::current_dir().context("resolving current directory")?;
+    let cwd = std::env::current_dir().map_err(Error::CurrentDir)?;
     let out = prepare_output(out, &cfg.vault, &cwd, force)?;
-    let parent = out
-        .parent()
-        .ok_or_else(|| anyhow!("--out {} has no parent directory", out.display()))?;
+    let parent = out.parent().ok_or_else(|| Error::NoParent(out.clone()))?;
     let mut stage = StageDir::create(parent)?;
 
-    // Db::open can apply the same derived-cache schema migrations as doctor/status. The actual export
-    // then reads identity, counts, and rows from one coherent transaction and never loads a model.
+    // Opening applies schema migrations; everything exported then comes from one read transaction.
     let db = Db::open(&cfg.db_path())?;
     let snapshot = write_staged_snapshot(&db, &stage.path, format, || {})?;
 
-    // Re-resolve after staging so an intervening symlink/path change fails closed before publication.
+    // A symlink may have changed while staging.
     let checked = safe_output_path_with_cwd(&out, &cfg.vault, &cwd)?;
     if checked != out {
-        bail!(
-            "--out changed while exporting ({} -> {}); refusing to publish",
-            out.display(),
-            checked.display()
-        );
+        return Err(Error::MovedWhileExporting { out, now: checked });
     }
     publish_staged(&mut stage, &out, force, format.vectors_file())?;
 
@@ -192,72 +274,53 @@ pub fn export(
 fn prepare_output(out: &Path, vault: &Path, cwd: &Path, force: bool) -> Result<PathBuf> {
     let out = safe_output_path_with_cwd(out, vault, cwd)?;
     if out.parent().is_none() {
-        bail!("refusing to use a filesystem root as --out")
+        return Err(Error::FilesystemRoot);
     }
 
     if let Ok(meta) = fs::symlink_metadata(&out) {
         if meta.file_type().is_symlink() {
-            bail!(
-                "--out {} is a symlink; choose a real directory",
-                out.display()
-            )
+            return Err(Error::Symlink(out));
         }
         if !meta.is_dir() {
-            bail!("--out {} exists and is not a directory", out.display())
+            return Err(Error::ExistingFile(out));
         }
         if !force && dir_non_empty(&out)? {
-            bail!(
-                "--out {} is not empty; pass --force to overwrite",
-                out.display()
-            )
+            return Err(Error::NotEmpty(out));
         }
     }
 
-    let parent = out
-        .parent()
-        .ok_or_else(|| anyhow!("--out {} has no parent directory", out.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let parent = out.parent().ok_or_else(|| Error::NoParent(out.clone()))?;
+    fs::create_dir_all(parent).map_err(at("creating", &parent))?;
 
-    // Creating missing ancestors can expose a symlink alias not visible in the first lexical pass.
+    // Creating an ancestor can expose a symlink alias.
     let checked = safe_output_path_with_cwd(&out, vault, cwd)?;
     if checked != out {
-        bail!(
-            "--out resolved differently after creating its parent ({} -> {})",
-            out.display(),
-            checked.display()
-        )
+        return Err(Error::MovedWhileCreating { out, now: checked });
     }
     Ok(out)
 }
 
-/// Resolve relative paths, lexical `..`, existing symlink ancestors, and unresolved suffixes. Refuse
-/// any destination at or below the similarly resolved vault path, including when the vault does not
-/// exist yet. Errors fail closed rather than turning an unreadable path into "outside".
+// Fails closed: a path that can't be read is never taken to be outside the vault.
 fn safe_output_path_with_cwd(out: &Path, vault: &Path, cwd: &Path) -> Result<PathBuf> {
-    let out_abs = crate::path_safety::absolute_from(out, cwd)?;
+    let out_abs = path_safety::absolute_from(out, cwd)?;
     if let Ok(meta) = fs::symlink_metadata(&out_abs)
         && meta.file_type().is_symlink()
     {
-        bail!(
-            "--out {} is a symlink; choose a real directory",
-            out_abs.display()
-        )
+        return Err(Error::Symlink(out_abs));
     }
-    let out_resolved = crate::path_safety::resolve_from(&out_abs, cwd)?;
-    let vault_resolved = crate::path_safety::resolve_from(vault, cwd)?;
+    let out_resolved = path_safety::resolve_from(&out_abs, cwd)?;
+    let vault_resolved = path_safety::resolve_from(vault, cwd)?;
     if out_resolved.starts_with(&vault_resolved) {
-        bail!(
-            "--out {} is inside the vault ({}) — G1: the vault holds Markdown only",
-            out.display(),
-            vault.display()
-        )
+        return Err(Error::InsideVault {
+            out: out.to_path_buf(),
+            vault: vault.to_path_buf(),
+        });
     }
     Ok(out_resolved)
 }
 
 fn dir_non_empty(path: &Path) -> Result<bool> {
-    let mut entries =
-        fs::read_dir(path).with_context(|| format!("inspecting {}", path.display()))?;
+    let mut entries = fs::read_dir(path).map_err(at("inspecting", &path))?;
     Ok(entries.next().transpose()?.is_some())
 }
 
@@ -266,21 +329,17 @@ fn create_new(path: &Path) -> Result<File> {
         .write(true)
         .create_new(true)
         .open(path)
-        .with_context(|| format!("creating fresh staging file {}", path.display()))
+        .map_err(at("creating fresh staging file", &path))
+        .map_err(Error::from)
 }
 
 fn flush_and_sync(mut writer: BufWriter<File>, path: &Path) -> Result<()> {
-    writer
-        .flush()
-        .with_context(|| format!("flushing {}", path.display()))?;
-    writer
-        .get_ref()
-        .sync_all()
-        .with_context(|| format!("syncing {}", path.display()))
+    writer.flush().map_err(at("flushing", &path))?;
+    writer.get_ref().sync_all().map_err(at("syncing", &path))?;
+    Ok(())
 }
 
-/// Stream one coherent SQLite snapshot into fresh staged artifacts. `before_rows` exists solely to
-/// exercise snapshot isolation in tests; production passes a no-op.
+// `before_rows` lets a test write between the snapshot and the rows.
 fn write_staged_snapshot<F>(
     db: &Db,
     stage: &Path,
@@ -290,15 +349,12 @@ fn write_staged_snapshot<F>(
 where
     F: FnOnce(),
 {
-    let tx = db
-        .conn
-        .unchecked_transaction()
-        .context("starting export read transaction")?;
+    let tx = db.conn.unchecked_transaction().map_err(Error::Begin)?;
 
     let embed_model: String = tx
         .query_row("SELECT v FROM meta WHERE k='embed_model'", [], |r| r.get(0))
         .optional()?
-        .ok_or_else(|| anyhow!("embedding identity is not pinned — run `vagus reindex`"))?;
+        .ok_or(Error::IdentityNotPinned)?;
 
     let dims: usize = match tx
         .query_row("SELECT v FROM meta WHERE k='embed_dims'", [], |r| {
@@ -308,7 +364,7 @@ where
     {
         Some(raw) => raw
             .parse()
-            .with_context(|| format!("invalid pinned embed_dims {raw:?}; reindex"))?,
+            .map_err(|source| Error::InvalidDims { raw, source })?,
         None => {
             let bytes: Option<i64> = tx
                 .query_row(
@@ -319,32 +375,28 @@ where
                 .optional()?;
             match bytes {
                 Some(n) if n > 0 && n % 4 == 0 => usize::try_from(n / 4)?,
-                _ => bail!(
-                    "nothing embedded and no embedding dimensions pinned — run `vagus reindex`"
-                ),
+                _ => return Err(Error::DimsNotPinned),
             }
         }
     };
     if dims == 0 {
-        bail!("pinned embed_dims is zero; reindex")
+        return Err(Error::ZeroDims);
     }
-    let expected_bytes = dims
-        .checked_mul(4)
-        .ok_or_else(|| anyhow!("pinned embed_dims is too large"))?;
+    let expected_bytes = dims.checked_mul(4).ok_or(Error::DimsTooLarge)?;
 
     let count_i64: i64 = tx.query_row(
         "SELECT count(*) FROM chunks WHERE embedding IS NOT NULL",
         [],
         |r| r.get(0),
     )?;
-    let count = usize::try_from(count_i64).context("negative embedded row count")?;
+    let count = usize::try_from(count_i64).map_err(Error::NegativeRowCount)?;
     let skipped: i64 = tx.query_row(
         "SELECT count(*) FROM chunks WHERE embedding IS NULL",
         [],
         |r| r.get(0),
     )?;
 
-    // The transaction has performed reads and therefore fixed its WAL snapshot before the hook.
+    // The reads above have fixed the WAL snapshot.
     before_rows();
 
     let vectors_file = format.vectors_file();
@@ -376,10 +428,12 @@ where
             let embedding: Vec<u8> = row.get(8)?;
 
             if embedding.len() != expected_bytes {
-                bail!(
-                    "chunk {chunk_id} has a {}-byte embedding, expected {expected_bytes} (dims {dims}) — DB embedding space is inconsistent (G4); reindex",
-                    embedding.len()
-                )
+                return Err(Error::EmbeddingSize {
+                    chunk_id,
+                    found: embedding.len(),
+                    expected: expected_bytes,
+                    dims,
+                });
             }
             vectors.write_all(&embedding)?;
             let row = MetaRow {
@@ -388,7 +442,7 @@ where
                 path: &path,
                 ord,
                 heading: &heading,
-                blen: usize::try_from(blen_i64).context("negative chunk body length")?,
+                blen: usize::try_from(blen_i64).map_err(Error::NegativeBodyLength)?,
                 created_at,
                 source: source.as_deref(),
                 vec_key: vec_key.map(|key| key as u64),
@@ -400,7 +454,10 @@ where
         i
     };
     if actual != count {
-        bail!("snapshot row count changed unexpectedly: counted {count}, streamed {actual}")
+        return Err(Error::RowCountChanged {
+            counted: count,
+            streamed: actual,
+        });
     }
     flush_and_sync(vectors, &vectors_path)?;
     flush_and_sync(meta, &meta_path)?;
@@ -420,7 +477,7 @@ where
     manifest_writer.write_all(b"\n")?;
     flush_and_sync(manifest_writer, &manifest_path)?;
 
-    tx.commit().context("finishing export read transaction")?;
+    tx.commit().map_err(Error::Finish)?;
     Ok(Snapshot {
         embed_model,
         dims,
@@ -429,48 +486,36 @@ where
     })
 }
 
-/// Publish staged files. For an existing directory the old manifest is removed first, payloads are
-/// replaced by rename (never opened through a leaf symlink), and the new manifest is renamed last.
-/// Thus any interrupted/failed forced export lacks the completion marker instead of blessing a mixed
-/// dataset. A new output directory is published with one directory rename.
+// The old manifest goes first and the new one comes last, so an interrupted export has no
+// completion marker.
 fn publish_staged(stage: &mut StageDir, out: &Path, force: bool, vectors_file: &str) -> Result<()> {
     match fs::symlink_metadata(out) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::rename(&stage.path, out)
-                .with_context(|| format!("publishing {}", out.display()))?;
+            fs::rename(&stage.path, out).map_err(at("publishing", &out))?;
             stage.disarm();
             return Ok(());
         }
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", out.display())),
+        Err(e) => return Err(at("inspecting", &out)(e).into()),
         Ok(meta) if meta.file_type().is_symlink() => {
-            bail!(
-                "--out {} became a symlink; refusing to publish",
-                out.display()
-            )
+            return Err(Error::BecameSymlink(out.to_path_buf()));
         }
         Ok(meta) if !meta.is_dir() => {
-            bail!("--out {} is not a directory", out.display())
+            return Err(Error::NotADirectory(out.to_path_buf()));
         }
         Ok(_) => {}
     }
     if !force && dir_non_empty(out)? {
-        bail!(
-            "--out {} became non-empty; pass --force to overwrite",
-            out.display()
-        )
+        return Err(Error::BecameNonEmpty(out.to_path_buf()));
     }
 
-    // Invalidate any prior completed generation before changing either payload.
     remove_leaf_if_present(&out.join("manifest.json"))?;
     install_staged_file(&stage.path.join(vectors_file), &out.join(vectors_file))?;
     install_staged_file(&stage.path.join("meta.jsonl"), &out.join("meta.jsonl"))?;
-    // Completion marker is always last.
     install_staged_file(
         &stage.path.join("manifest.json"),
         &out.join("manifest.json"),
     )?;
-    fs::remove_dir(&stage.path)
-        .with_context(|| format!("removing staging directory {}", stage.path.display()))?;
+    fs::remove_dir(&stage.path).map_err(at("removing staging directory", &stage.path))?;
     stage.disarm();
     Ok(())
 }
@@ -478,24 +523,25 @@ fn publish_staged(stage: &mut StageDir, out: &Path, force: bool, vectors_file: &
 fn remove_leaf_if_present(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-            bail!("refusing to replace directory artifact {}", path.display())
+            Err(Error::DirectoryArtifact(path.to_path_buf()))
         }
-        Ok(_) => fs::remove_file(path).with_context(|| format!("removing {}", path.display())),
+        Ok(_) => Ok(fs::remove_file(path).map_err(at("removing", path))?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+        Err(e) => Err(at("inspecting", &path)(e).into()),
     }
 }
 
 fn install_staged_file(src: &Path, dest: &Path) -> Result<()> {
     remove_leaf_if_present(dest)?;
-    fs::rename(src, dest)
-        .with_context(|| format!("publishing {} -> {}", src.display(), dest.display()))
+    fs::rename(src, dest).map_err(|source| Error::Publish {
+        from: src.to_path_buf(),
+        to: dest.to_path_buf(),
+        source,
+    })
 }
 
-/// NumPy v1.0 header for a C-order (row-major) float32 array of shape `(n, d)`. Dependency-free.
-///
-/// Layout: magic `\x93NUMPY`, version `\x01\x00`, u16-LE header length, then the ASCII dict padded
-/// with spaces so the whole preamble is a multiple of 64 bytes and ends in `\n`.
+// NumPy v1.0: magic, version, u16-LE length, then a dict padded so that the preamble is a multiple
+// of 64 bytes.
 fn npy_header(n: usize, d: usize) -> Vec<u8> {
     let dict = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({n}, {d}), }}");
     const PREAMBLE: usize = 6 + 2 + 2;
@@ -709,7 +755,7 @@ mod tests {
         seed(&db);
         let out = cfg.vault.join("export");
         let err = export(&cfg, &out, ExportFormat::Npy, false, false).unwrap_err();
-        assert!(err.to_string().contains("G1"), "err: {err}");
+        assert!(matches!(err, Error::InsideVault { .. }), "err: {err}");
         assert!(
             !cfg.vault.exists(),
             "must not create even a missing vault ancestor"
@@ -759,7 +805,6 @@ mod tests {
 
         let mut stage = StageDir::create(parent).unwrap();
         fs::write(stage.path.join("vectors.npy"), "new vectors").unwrap();
-        // meta.jsonl is deliberately absent: publication fails after vectors move.
         assert!(publish_staged(&mut stage, &out, true, "vectors.npy").is_err());
         assert!(!out.join("manifest.json").exists());
     }

@@ -4438,7 +4438,6 @@ dependencies = [
 name = "vagus"
 version = "0.15.1"
 dependencies = [
- "anyhow",
  "candle-core",
  "candle-transformers",
  "chrono",
@@ -4454,6 +4453,7 @@ dependencies = [
  "sha2",
  "tantivy",
  "terminal_size",
+ "thiserror 2.0.18",
  "tokenizers",
  "usearch",
  "vagus-plugin-protocol",
@@ -4462,7 +4462,7 @@ dependencies = [
 
 [[package]]
 name = "vagus-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "serde_json",
@@ -4471,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "vagus-plugin-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -1,10 +1,3 @@
-//! vagus — local-first PARA second brain: a hybrid-search CLI over a plain-Markdown vault.
-//!
-//! See `design/` and `CLAUDE.md` for the hard invariants. In particular: only Markdown lives in the
-//! iCloud vault; the index/DB/model-cache live outside iCloud and are a rebuildable cache — except
-//! the `ticks` counters and explicit `tick_runs`/`tick_events` presentation provenance in meta.db,
-//! which are local user data (ADR 0021/G25).
-
 mod chunk;
 mod config;
 mod db;
@@ -17,10 +10,12 @@ mod init;
 mod interrupt;
 mod lex;
 mod notes;
+mod path_error;
 mod path_safety;
 mod plugin;
 mod provenance;
 mod relevance;
+mod report;
 mod rerank;
 #[cfg(feature = "generate")]
 mod rewrite;
@@ -33,26 +28,121 @@ mod vector;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
+use thiserror::Error;
 
 use config::Config;
 use db::Db;
-use search::Mode;
 
-/// clap parser for an explicit bounded relevance floor. `NaN` and infinities are rejected alongside
-/// ordinary out-of-range values so a malformed threshold cannot silently retain/drop everything.
-fn unit_interval(raw: &str) -> std::result::Result<f32, String> {
-    let value: f32 = raw
-        .parse()
-        .map_err(|_| format!("`{raw}` is not a number"))?;
-    if value.is_finite() && (0.0..=1.0).contains(&value) {
-        Ok(value)
-    } else {
-        Err(format!("must be a finite number in 0.0..=1.0 (got {raw})"))
+#[derive(Debug, Error)]
+enum Error {
+    #[cfg(not(feature = "generate"))]
+    #[error("this build has no local rewriter (compiled without the `generate` feature)")]
+    NoRewriter,
+    #[error("refusing to open derived data at an unsafe path: {0}")]
+    UnsafeDataDir(StorageError),
+    #[error("model fetch/validation failed:\n  - {}", bullets(.0))]
+    FetchModels(Vec<FetchError>),
+    #[error(transparent)]
+    Config(#[from] config::Error),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+    #[error(transparent)]
+    Lex(#[from] lex::Error),
+    #[error(transparent)]
+    Index(#[from] index::Error),
+    #[error(transparent)]
+    Search(#[from] search::Error),
+    #[error(transparent)]
+    Eval(#[from] eval::Error),
+    #[cfg(feature = "generate")]
+    #[error(transparent)]
+    Rewrite(#[from] rewrite::Error),
+    #[error(transparent)]
+    Notes(#[from] notes::Error),
+    #[error(transparent)]
+    Init(#[from] init::Error),
+    #[error(transparent)]
+    Skills(#[from] skills::Error),
+    #[error(transparent)]
+    Export(#[from] export::Error),
+    #[error(transparent)]
+    Ticks(#[from] ticks::Error),
+    #[error(transparent)]
+    Plugin(#[from] plugin::Error),
+}
+
+impl Error {
+    fn interrupted(&self) -> Option<&index::Interrupted> {
+        match self {
+            Self::Index(error) => error.interrupted(),
+            Self::Search(error) => error.interrupted(),
+            Self::Notes(error) => error.interrupted(),
+            Self::Plugin(error) => error.interrupted(),
+            #[cfg(not(feature = "generate"))]
+            Self::NoRewriter => None,
+            #[cfg(feature = "generate")]
+            Self::Rewrite(_) => None,
+            Self::UnsafeDataDir(_)
+            | Self::FetchModels(_)
+            | Self::Config(_)
+            | Self::Db(_)
+            | Self::Lex(_)
+            | Self::Eval(_)
+            | Self::Init(_)
+            | Self::Skills(_)
+            | Self::Export(_)
+            | Self::Ticks(_) => None,
+        }
     }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Error)]
+enum StorageError {
+    #[error("{} resolves inside vault {} (G1 violation)", path.display(), vault.display())]
+    InsideVault { path: PathBuf, vault: PathBuf },
+    #[error(transparent)]
+    Safety(#[from] path_safety::Error),
+}
+
+#[derive(Debug, Error)]
+enum FetchError {
+    #[error("unsafe model-cache path: {0}")]
+    Cache(StorageError),
+    #[error("embedder: {0}")]
+    Embedder(ModelError),
+    #[error("reranker: {0}")]
+    Reranker(ModelError),
+}
+
+#[derive(Debug, Error)]
+enum ModelError {
+    #[error(
+        "embedder returned {found} values; expected {} finite values",
+        config::EMBED_DIMS
+    )]
+    EmbedderValues { found: usize },
+    #[error("reranker did not return one finite validation score")]
+    RerankerScore,
+    #[error("{model} loaded but its on-disk cache is incomplete")]
+    IncompleteCache { model: &'static str },
+    #[error(transparent)]
+    Embed(#[from] embed::Error),
+    #[error(transparent)]
+    Rerank(#[from] rerank::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+fn bullets(errors: &[FetchError]) -> String {
+    let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    lines.join("\n  - ")
 }
 
 #[derive(Parser)]
@@ -86,115 +176,9 @@ enum Command {
     /// Compact the tantivy index (force-merge segments, drop tombstones) without re-embedding.
     Compact,
     /// Search the vault (hybrid by default).
-    Search {
-        /// The query text.
-        query: String,
-        /// Which retriever(s) to use.
-        #[arg(long, value_enum, default_value_t = Mode::Hybrid)]
-        mode: Mode,
-        /// Emit machine-readable JSON (stable shape unless explicit --tick-provenance wraps it).
-        #[arg(long)]
-        json: bool,
-        /// Emit a versioned `{run,hits}` wrapper with truthful fused/source/rerank/final ranks for
-        /// presentation ticks. Requires the exact+reranked full-body tier-2 pipeline (ADR 0021/G25).
-        #[arg(long)]
-        tick_provenance: bool,
-        /// Max results: distinct notes by default; individual chunks with --chunks.
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
-        /// Skip the automatic incremental index refresh before searching.
-        #[arg(long)]
-        no_index: bool,
-        /// Show full detail: full vault path, full heading breadcrumb, and the full snippet (the
-        /// pre-compaction layout — no width truncation, no same-note grouping).
-        #[arg(long, short = 'l')]
-        verbose: bool,
-        /// Show results from every context, ignoring any inherited .vagus exclusion rules.
-        #[arg(long)]
-        all: bool,
-        /// Reorder results with the in-core cross-encoder reranker (tier-1; loads a ~150MB model on
-        /// first use). Re-scores a deeper candidate pool against full chunk bodies. RRF is untouched.
-        #[arg(long)]
-        rerank: bool,
-        /// Give the reranker up to N adjacent chunks on each side of the matched chunk (0-2).
-        /// Search results still return only the matched chunk body. Requires --rerank or --smart.
-        #[arg(long, default_value_t = 0, value_parser = rerank::parse_context_radius)]
-        rerank_context: usize,
-        /// Include each hit's full chunk body in the output (the `--json` skill path consumes this;
-        /// human output prints the untruncated body). Default output is unchanged.
-        #[arg(long)]
-        full: bool,
-        /// Drop hits scoring below this percent of the top hit (relative-to-top; mode-dependent feel).
-        #[arg(long)]
-        min_score: Option<f32>,
-        /// Show each hit's bounded semantic relevance: finite EmbeddingGemma cosine clamped to
-        /// [0,1]. A heuristic, not a probability; JSON names the policy. Opt-in so default
-        /// human/JSON output stays stable. Unsupported with --mode bm25 or --smart, which has no
-        /// retained original-query cosine.
-        #[arg(long)]
-        relevance: bool,
-        /// Drop hits below this bounded semantic relevance floor (0.0..=1.0); implies --relevance.
-        /// A positive floor drops hits without an original-query cosine and disables adaptive tidy.
-        #[arg(long, value_parser = unit_interval)]
-        min_relevance: Option<f32>,
-        /// Tier-1 "smart" search: a local model expands the query (lex/vec/HyDE variants), each is
-        /// retrieved and fused, then reranked. Offline, no coding agent. Implies --rerank. Requires the
-        /// `generate` build feature (falls back to --rerank if absent).
-        #[arg(long)]
-        smart: bool,
-        /// Keep only notes created within this window (e.g. `10h`, `5d`, `3m`, or `1y`). Uses the
-        /// frontmatter `created` time, falling back to file mtime for notes without it (ADR 0017).
-        /// A post-rank filter — ranking (RRF) is unchanged.
-        #[arg(long, value_name = "DURATION")]
-        since: Option<util::SinceDuration>,
-        /// Keep only notes whose frontmatter `source` matches (case-insensitive). Notes without a
-        /// `source` are excluded when this is set (ADR 0017). A post-rank filter — RRF is unchanged.
-        #[arg(long, value_name = "STR")]
-        source: Option<String>,
-        /// Print a per-stage timing breakdown to stderr (rewrite/embed/rerank load + compute, fuse,
-        /// total). Diagnostic for `--smart`/`--rerank`; stdout and the `--json` shape are unchanged.
-        #[arg(long)]
-        timings: bool,
-        /// Force exact brute-force semantic search in every mode instead of usearch HNSW (ADR 0019).
-        /// Exact is already automatic below 10k embedded chunks; this is the large-corpus oracle.
-        #[arg(long)]
-        exact: bool,
-        /// Return individual chunk hits instead of one best-chunk hit per note; --limit then counts
-        /// chunks (the pre-0.7 behavior — ADR 0020).
-        #[arg(long)]
-        chunks: bool,
-        /// Fill up to --limit by disabling the adaptive low-signal RRF-tail cutoff. Only affects
-        /// plain hybrid note results; ranking and scores are unchanged (ADR 0023).
-        #[arg(long)]
-        exhaustive: bool,
-    },
+    Search(search::SearchArgs),
     /// Score the fixed current index against vault-specific JSONL relevance judgments (ADR 0024).
-    Eval {
-        /// JSONL labels: one query and its relevant vault-relative note paths per line.
-        labels: PathBuf,
-        /// Requested result depth. Metrics are P@k, R@k, RR@k/MRR@k, and optional nDCG@k.
-        #[arg(long, default_value = "10", value_parser = eval::parse_positive_k)]
-        k: usize,
-        /// Which retriever(s) to evaluate.
-        #[arg(long, value_enum, default_value_t = Mode::Hybrid)]
-        mode: Mode,
-        /// Evaluate the cross-encoder ordering (its capped-prefix policy is recorded in provenance).
-        #[arg(long)]
-        rerank: bool,
-        /// Give the evaluated reranker up to N adjacent chunks on each side (0-2). Requires --rerank.
-        #[arg(long, default_value_t = 0, value_parser = rerank::parse_context_radius)]
-        rerank_context: usize,
-        /// Force the exact cosine oracle; otherwise the normal scale-selected backend is recorded.
-        #[arg(long)]
-        exact: bool,
-        /// Report the top hit's bounded semantic relevance diagnostic instead of its mode score.
-        /// Unsupported with --mode bm25; ranking and metrics are unchanged (ADR 0026).
-        #[arg(long)]
-        relevance: bool,
-        /// Emit stable schema-versioned JSON rather than the human table.
-        #[arg(long)]
-        json: bool,
-    },
+    Eval(eval::EvalArgs),
     /// Apply ADR 0025's fixed statistical gate to baseline/candidate eval JSON reports.
     EvalGate {
         /// Baseline report from unmodified RRF k=60 on the frozen held-out qrels/index.
@@ -211,29 +195,7 @@ enum Command {
         query: String,
     },
     /// Create a new note in `00-Inbox/` and index it.
-    AddNote {
-        /// Note title (becomes part of the filename and the `title` frontmatter).
-        title: String,
-        /// PARA bucket to create in (default: the inbox).
-        #[arg(long, default_value = "inbox")]
-        para: String,
-        /// Provenance to record in frontmatter (URL or where it came from).
-        #[arg(long)]
-        source: Option<String>,
-        /// Additional producer metadata as a JSON object. Top-level keys become safe, searchable YAML
-        /// frontmatter; Vagus-owned keys are rejected. Intended for integrations such as Corti.
-        #[arg(long, value_name = "OBJECT")]
-        frontmatter_json: Option<String>,
-        /// Print only the created file's absolute path (for the skill to consume).
-        #[arg(long)]
-        print_path: bool,
-        /// Open the new note in $VISUAL/$EDITOR, then re-index it.
-        #[arg(long, short = 'e')]
-        edit: bool,
-        /// Never open an editor (even when run interactively).
-        #[arg(long)]
-        no_edit: bool,
-    },
+    AddNote(notes::AddNoteArgs),
     /// List notes currently in `00-Inbox/`.
     Inbox {
         /// Keep only notes created within this window (e.g. `10h`, `5d`, `3m`, or `1y`). Uses the
@@ -244,26 +206,7 @@ enum Command {
         json: bool,
     },
     /// Move a note into a PARA folder (enriching frontmatter), or suggest destinations.
-    File {
-        /// Path to the note (absolute, or relative to the vault).
-        path: String,
-        /// Destination PARA folder, e.g. `10-Projects/Website v2`.
-        #[arg(long)]
-        to: Option<String>,
-        /// Instead of moving, suggest destinations.
-        #[arg(long)]
-        suggest: bool,
-        /// With --suggest, emit JSON (for the /vagus-process-inbox skill). With --stats, emit the
-        /// per-step timing breakdown as one stable JSON object instead of the table.
-        #[arg(long)]
-        json: bool,
-        /// Show how a suggestion is computed (query text, search hits, folder derivation).
-        #[arg(long)]
-        thought_process: bool,
-        /// After filing, print a per-step timing breakdown (enrich/move/index sub-steps + total).
-        #[arg(long)]
-        stats: bool,
-    },
+    File(notes::FileArgs),
     /// Create or complete the vault's PARA folder layout (idempotent and fail-closed).
     Init {
         /// Use the fixed iCloud Drive Brain directory and symlink the configured vault path to it.
@@ -385,179 +328,79 @@ enum VectorsAction {
     },
 }
 
-fn main() -> Result<()> {
-    let result = run_cli();
-    // A Ctrl-C'd index run already committed its progress; say how to resume and exit like SIGINT.
-    if let Err(error) = &result
-        && let Some(stopped) = error.downcast_ref::<index::Interrupted>()
-    {
+fn main() -> ExitCode {
+    let Err(error) = run_cli() else {
+        return ExitCode::SUCCESS;
+    };
+    // The interrupted run committed its progress, so this exits as SIGINT would.
+    if let Some(stopped) = error.interrupted() {
         eprintln!("vagus: {stopped}");
-        std::process::exit(130);
+        return ExitCode::from(130);
     }
-    result
+    eprintln!("Error: {}", report::full(&error));
+    ExitCode::FAILURE
+}
+
+// Every command that opens or creates derived data loads its config here; doctor doesn't, so that
+// it can print a diagnosis.
+fn checked_config() -> Result<Config> {
+    let cfg = Config::load()?;
+    cfg.validate_storage_separation()?;
+    Ok(cfg)
 }
 
 fn run_cli() -> Result<()> {
-    let cli = Cli::parse();
-    // Pure report comparison: no vault/config/model/index is needed or touched.
-    if let Command::EvalGate {
-        baseline,
-        candidate,
-        json,
-    } = &cli.command
-    {
-        return eval::run_gate(baseline, candidate, *json);
-    }
-    let cfg = Config::load()?;
-    // Every command that may open/create meta.db or a model cache enforces G1 first. Doctor performs
-    // the same validation itself so it can print a diagnostic instead of failing before its report.
-    if !matches!(&cli.command, Command::Doctor { .. }) {
-        cfg.validate_storage_separation()?;
-    }
-
-    match cli.command {
-        Command::Status => cmd_status(&cfg)?,
-        Command::Index => cmd_index(&cfg)?,
-        Command::Reindex { since } => cmd_reindex(&cfg, since.as_ref())?,
-        Command::Compact => cmd_compact(&cfg)?,
-        Command::Search {
-            query,
-            mode,
+    match Cli::parse().command {
+        Command::EvalGate {
+            baseline,
+            candidate,
             json,
-            tick_provenance,
-            limit,
-            no_index,
-            verbose,
-            all,
-            rerank,
-            rerank_context,
-            full,
-            min_score,
-            relevance,
-            min_relevance,
-            smart,
-            since,
-            source,
-            timings,
-            exact,
-            chunks,
-            exhaustive,
-        } => search::run(
-            &cfg,
-            &query,
-            mode,
-            json,
-            tick_provenance,
-            limit,
-            no_index,
-            verbose,
-            all,
-            full,
-            rerank,
-            rerank_context,
-            min_score,
-            relevance,
-            min_relevance,
-            smart,
-            since.as_ref().map(util::SinceDuration::cutoff),
-            source.as_deref(),
-            exact,
-            timings,
-            chunks,
-            exhaustive,
-        )?,
-        Command::Eval {
-            labels,
-            k,
-            mode,
-            rerank,
-            rerank_context,
-            exact,
-            relevance,
-            json,
-        } => eval::run(
-            &cfg,
-            &labels,
-            k,
-            mode,
-            rerank,
-            rerank_context,
-            exact,
-            relevance,
-            json,
-        )?,
-        Command::EvalGate { .. } => unreachable!("eval-gate returned before loading config"),
-        Command::Rewrite { query } => {
-            #[cfg(feature = "generate")]
-            {
-                rewrite::run_cli(&cfg, &query)?;
-            }
-            #[cfg(not(feature = "generate"))]
-            {
-                let _ = query;
-                anyhow::bail!(
-                    "this build has no local rewriter (compiled without the `generate` feature)"
-                );
-            }
+        } => eval::run_gate(&baseline, &candidate, json)?,
+        Command::Doctor { fetch_models } => cmd_doctor(&Config::load()?, fetch_models)?,
+        Command::Status => cmd_status(&checked_config()?)?,
+        Command::Index => cmd_index(&checked_config()?)?,
+        Command::Reindex { since } => cmd_reindex(&checked_config()?, since.as_ref())?,
+        Command::Compact => cmd_compact(&checked_config()?)?,
+        Command::Search(args) => search::run(&checked_config()?, &args)?,
+        Command::Eval(args) => eval::run(&checked_config()?, &args)?,
+        #[cfg(feature = "generate")]
+        Command::Rewrite { query } => rewrite::run_cli(&checked_config()?, &query)?,
+        #[cfg(not(feature = "generate"))]
+        Command::Rewrite { query: _ } => {
+            checked_config()?;
+            return Err(Error::NoRewriter);
         }
-        Command::AddNote {
-            title,
-            para,
-            source,
-            frontmatter_json,
-            print_path,
-            edit,
-            no_edit,
-        } => notes::add_note(
-            &cfg,
-            &title,
-            &para,
-            source.as_deref(),
-            frontmatter_json.as_deref(),
-            print_path,
-            edit,
-            no_edit,
-        )?,
+        Command::AddNote(args) => notes::add_note(&checked_config()?, &args)?,
         Command::Inbox { since, json } => {
-            notes::inbox(&cfg, json, since.as_ref().map(util::SinceDuration::cutoff))?
+            let since = since.as_ref().map(util::SinceDuration::cutoff);
+            notes::inbox(&checked_config()?, json, since)?;
         }
-        Command::File {
-            path,
-            to,
-            suggest,
-            json,
-            thought_process,
-            stats,
-        } => notes::file(
-            &cfg,
-            &path,
-            to.as_deref(),
-            suggest,
-            json,
-            thought_process,
-            stats,
-        )?,
-        Command::Init { icloud } => init::run(&cfg, icloud)?,
-        Command::Tutorial => cmd_tutorial(&cfg),
-        Command::Doctor { fetch_models } => cmd_doctor(&cfg, fetch_models)?,
-        Command::Skills { action } => match action {
-            SkillsAction::Install { agent, dir, force } => skills::install(agent, dir, force)?,
-            SkillsAction::List { agent } => skills::list(agent)?,
-        },
-        Command::Vectors { action } => match action {
-            VectorsAction::Export {
-                out,
-                format,
-                force,
-                json,
-            } => export::export(&cfg, &out, format, force, json)?,
-        },
+        Command::File(args) => notes::file(&checked_config()?, &args)?,
+        Command::Init { icloud } => init::run(&checked_config()?, icloud)?,
+        Command::Tutorial => cmd_tutorial(&checked_config()?),
+        Command::Skills { action } => {
+            checked_config()?;
+            match action {
+                SkillsAction::Install { agent, dir, force } => skills::install(agent, dir, force)?,
+                SkillsAction::List { agent } => skills::list(agent)?,
+            }
+        }
+        Command::Vectors {
+            action:
+                VectorsAction::Export {
+                    out,
+                    format,
+                    force,
+                    json,
+                },
+        } => export::export(&checked_config()?, &out, format, force, json)?,
         Command::Plugins => {
+            checked_config()?;
             let builtins: Vec<String> = Cli::command()
                 .get_subcommands()
                 .map(|c| c.get_name().to_string())
                 .collect();
-            plugin::list(&builtins)?;
+            plugin::list(&builtins);
         }
         Command::Tick {
             paths,
@@ -566,16 +409,18 @@ fn run_cli() -> Result<()> {
             query,
             json,
         } => ticks::tick(
-            &cfg,
+            &checked_config()?,
             &paths,
             events.as_deref(),
             store_query,
             query.as_deref(),
             json,
         )?,
-        Command::Fame { limit, all, json } => ticks::fame(&cfg, limit, all, json)?,
-        Command::Ticks { limit, all, json } => ticks::ticks_report(&cfg, limit, all, json)?,
-        Command::External(argv) => plugin::dispatch(&cfg, &argv)?,
+        Command::Fame { limit, all, json } => ticks::fame(&checked_config()?, limit, all, json)?,
+        Command::Ticks { limit, all, json } => {
+            ticks::ticks_report(&checked_config()?, limit, all, json)?;
+        }
+        Command::External(argv) => plugin::dispatch(&checked_config()?, &argv)?,
     }
     Ok(())
 }
@@ -633,7 +478,7 @@ fn cmd_doctor(cfg: &Config, fetch_models: bool) -> Result<()> {
             .unwrap_or_else(|e| e.to_string()),
     );
     if let Err(e) = data_safe {
-        bail!("refusing to open derived data at an unsafe path: {e}")
+        return Err(Error::UnsafeDataDir(e));
     }
 
     let db = Db::open(&cfg.db_path())?;
@@ -671,7 +516,7 @@ fn cmd_doctor(cfg: &Config, fetch_models: bool) -> Result<()> {
     let mut fetch_errors = Vec::new();
     if fetch_models {
         if let Err(e) = cache_safe {
-            fetch_errors.push(format!("unsafe model-cache path: {e}"));
+            fetch_errors.push(FetchError::Cache(e));
             line(
                 "embedder model",
                 false,
@@ -691,20 +536,20 @@ fn cmd_doctor(cfg: &Config, fetch_models: bool) -> Result<()> {
                 Ok(detail) => line("embedder model", true, &detail),
                 Err(e) => {
                     line("embedder model", false, &e.to_string());
-                    fetch_errors.push(format!("embedder: {e}"));
+                    fetch_errors.push(FetchError::Embedder(e));
                 }
             }
             match validate_reranker(&cfg.cache_dir) {
                 Ok(detail) => line("reranker model", true, &detail),
                 Err(e) => {
                     line("reranker model", false, &e.to_string());
-                    fetch_errors.push(format!("reranker: {e}"));
+                    fetch_errors.push(FetchError::Reranker(e));
                 }
             }
         }
     } else {
-        // Presence-only checks are deliberately pure filesystem reads. Never call fastembed model
-        // constructors here: even a partial cache can make those constructors access the network.
+        // Looks at files only: fastembed's constructors can reach the network even with a partial
+        // cache.
         report_cache_state(
             "embedder model",
             &cfg.cache_dir,
@@ -731,8 +576,8 @@ fn cmd_doctor(cfg: &Config, fetch_models: bool) -> Result<()> {
         embedded == chunks,
         &format!("{files} files, {chunks} chunks, {embedded} embedded"),
     );
-    // G5/ADR 0029: every chunk needs its BM25 doc. A killed pre-checkpoint run left whole notes
-    // embedded but missing from tantivy while every other line read [ok].
+    // A killed run can leave whole notes embedded but missing from tantivy while every other line
+    // reads [ok].
     let running = index::run_in_progress(cfg);
     let in_flight = if running {
         " (an index run is in progress)"
@@ -837,10 +682,7 @@ fn cmd_doctor(cfg: &Config, fetch_models: bool) -> Result<()> {
     );
 
     if !fetch_errors.is_empty() {
-        bail!(
-            "model fetch/validation failed:\n  - {}",
-            fetch_errors.join("\n  - ")
-        )
+        return Err(Error::FetchModels(fetch_errors));
     }
     Ok(())
 }
@@ -886,22 +728,25 @@ fn vault_health(vault: &Path) -> (bool, String) {
     }
 }
 
-fn storage_path_health(path: &Path, vault: &Path) -> Result<()> {
-    if crate::path_safety::at_or_within(path, vault)? {
-        bail!(
-            "{} resolves inside vault {} (G1 violation)",
-            path.display(),
-            vault.display()
-        )
+fn storage_path_health(path: &Path, vault: &Path) -> std::result::Result<(), StorageError> {
+    if path_safety::at_or_within(path, vault)? {
+        return Err(StorageError::InsideVault {
+            path: path.to_path_buf(),
+            vault: vault.to_path_buf(),
+        });
     }
     Ok(())
 }
 
-fn model_cache_state(cache_dir: &Path, repo: &str, required: &[&str]) -> Result<ModelCacheState> {
+fn model_cache_state(
+    cache_dir: &Path,
+    repo: &str,
+    required: &[&str],
+) -> io::Result<ModelCacheState> {
     let repo_dir = cache_dir.join(repo);
     match std::fs::symlink_metadata(&repo_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ModelCacheState::Missing),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
         Ok(meta) if !meta.is_dir() => return Ok(ModelCacheState::Partial),
         Ok(_) => {}
     }
@@ -909,7 +754,7 @@ fn model_cache_state(cache_dir: &Path, repo: &str, required: &[&str]) -> Result<
     let entries = match std::fs::read_dir(&snapshots) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ModelCacheState::Partial),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
     for entry in entries {
         let entry = entry?;
@@ -922,7 +767,7 @@ fn model_cache_state(cache_dir: &Path, repo: &str, required: &[&str]) -> Result<
                 Ok(meta) if meta.is_file() && meta.len() > 0 => {}
                 Ok(_) => complete = false,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => complete = false,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         }
         if complete {
@@ -960,20 +805,18 @@ fn report_cache_state(
     }
 }
 
-fn validate_embedder(cache_dir: &Path) -> Result<String> {
+fn validate_embedder(cache_dir: &Path) -> std::result::Result<String, ModelError> {
     let mut embedder = embed::Embedder::new(cache_dir)?;
     let vector = embedder.embed_query("vagus doctor local model validation")?;
     if vector.len() != config::EMBED_DIMS || vector.iter().any(|value| !value.is_finite()) {
-        bail!(
-            "embedder returned {} values; expected {} finite values",
-            vector.len(),
-            config::EMBED_DIMS
-        )
+        return Err(ModelError::EmbedderValues {
+            found: vector.len(),
+        });
     }
     if model_cache_state(cache_dir, EMBED_CACHE_REPO, EMBED_CACHE_FILES)?
         != ModelCacheState::Complete
     {
-        bail!("embedder loaded but its on-disk cache is incomplete")
+        return Err(ModelError::IncompleteCache { model: "embedder" });
     }
     Ok(format!(
         "{} — downloaded, loaded, and verified at {} dims",
@@ -982,24 +825,23 @@ fn validate_embedder(cache_dir: &Path) -> Result<String> {
     ))
 }
 
-fn validate_reranker(cache_dir: &Path) -> Result<String> {
+fn validate_reranker(cache_dir: &Path) -> std::result::Result<String, ModelError> {
     let mut reranker = rerank::Reranker::new(cache_dir, 0)?;
     let scores = reranker.rerank(
         "vagus doctor local model validation",
         &["local model validation".to_string()],
     )?;
     if scores.len() != 1 || !scores[0].1.is_finite() {
-        bail!("reranker did not return one finite validation score")
+        return Err(ModelError::RerankerScore);
     }
     if model_cache_state(cache_dir, RERANK_CACHE_REPO, RERANK_CACHE_FILES)?
         != ModelCacheState::Complete
     {
-        bail!("reranker loaded but its on-disk cache is incomplete")
+        return Err(ModelError::IncompleteCache { model: "reranker" });
     }
     Ok("jina-reranker-v1-turbo-en — downloaded, loaded, and verified".into())
 }
 
-/// Total file count + bytes per file extension under `root` (recursive).
 fn dir_size_by_ext(root: &Path) -> BTreeMap<String, (u64, u64)> {
     let mut map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for e in walkdir::WalkDir::new(root).into_iter().flatten() {
@@ -1056,8 +898,7 @@ fn cmd_reindex(cfg: &Config, since: Option<&util::SinceDuration>) -> Result<()> 
     let cutoff = spec.cutoff();
     let stats = index::run(cfg, index::IndexMode::Since { cutoff })?;
     if stats.full_reindex {
-        // A chunk-format mismatch cannot be repaired partially (G4), so the existing auto-reindex
-        // upgrades the requested window to the mandatory full rebuild and says so on stderr.
+        // A chunk-format change can't be repaired partially, so the window became a full rebuild.
         println!(
             "reindex (full): {} new, {} changed, {} unchanged, {} removed",
             stats.new, stats.changed, stats.unchanged, stats.removed
@@ -1242,13 +1083,13 @@ mod eval_cli_tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::Eval {
+            Command::Eval(eval::EvalArgs {
                 k: 20,
-                mode: Mode::Vec,
+                mode: search::Mode::Vec,
                 exact: true,
                 json: true,
                 ..
-            }
+            })
         ));
     }
 
@@ -1299,10 +1140,10 @@ mod eval_cli_tests {
             Cli::try_parse_from(["vagus", "search", "query", "--min-relevance", "0.3"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Search {
+            Command::Search(search::SearchArgs {
                 min_relevance: Some(value),
                 ..
-            } if value == 0.3
+            }) if value == 0.3
         ));
     }
 
@@ -1326,11 +1167,11 @@ mod eval_cli_tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::Search {
+            Command::Search(search::SearchArgs {
                 rerank: true,
                 rerank_context: 2,
                 ..
-            }
+            })
         ));
     }
 
@@ -1340,10 +1181,10 @@ mod eval_cli_tests {
             Cli::try_parse_from(["vagus", "search", "query", "--tick-provenance"]).unwrap();
         assert!(matches!(
             search.command,
-            Command::Search {
+            Command::Search(search::SearchArgs {
                 tick_provenance: true,
                 ..
-            }
+            })
         ));
 
         let tick = Cli::try_parse_from([

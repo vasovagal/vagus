@@ -1,29 +1,40 @@
-//! Fail-closed path identity and containment helpers.
-//!
-//! Paths used for the vault, derived data, caches, and explicit exports may be relative, missing, or
-//! spelled through symlink aliases. Canonicalizing only an existing prefix loses the unresolved suffix;
-//! comparing only lexical paths misses aliases. These helpers do both without creating anything.
-
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use thiserror::Error;
 
-/// Resolve `path` from the process current directory, canonicalizing its nearest existing ancestor
-/// and retaining every unresolved suffix component.
+use crate::path_error::{PathError, at};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("resolving current directory")]
+    CurrentDir(#[source] io::Error),
+    #[error("path {} escapes the filesystem root", .0.display())]
+    EscapesRoot(PathBuf),
+    #[error("could not resolve {} to an absolute path", .0.display())]
+    NotAbsolute(PathBuf),
+    #[error("cannot find an existing ancestor for {}", .0.display())]
+    NoExistingAncestor(PathBuf),
+    #[error(transparent)]
+    Path(#[from] PathError),
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
 pub fn resolve(path: &Path) -> Result<PathBuf> {
-    let cwd = std::env::current_dir().context("resolving current directory")?;
+    let cwd = std::env::current_dir().map_err(Error::CurrentDir)?;
     resolve_from(path, &cwd)
 }
 
-/// Testable form of [`resolve`] with an explicit current directory for relative paths.
+// Canonicalizing only the part that exists would lose the rest, and comparing only lexical paths
+// would miss aliases.
 pub fn resolve_from(path: &Path, cwd: &Path) -> Result<PathBuf> {
     let absolute = absolute_from(path, cwd)?;
     resolve_existing_ancestor(&absolute)
 }
 
-/// Lexically normalize an absolute or cwd-relative path without requiring it to exist.
 pub fn absolute_from(path: &Path, cwd: &Path) -> Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -38,26 +49,24 @@ pub fn absolute_from(path: &Path, cwd: &Path) -> Result<PathBuf> {
             Component::CurDir => {}
             Component::ParentDir => {
                 if !clean.pop() {
-                    bail!("path {} escapes the filesystem root", path.display())
+                    return Err(Error::EscapesRoot(path.to_path_buf()));
                 }
             }
             Component::Normal(part) => clean.push(part),
         }
     }
     if !clean.is_absolute() {
-        bail!("could not resolve {} to an absolute path", path.display())
+        return Err(Error::NotAbsolute(path.to_path_buf()));
     }
     Ok(clean)
 }
 
-/// Whether either resolved path is equal to or nested below the other.
 pub fn overlap(a: &Path, b: &Path) -> Result<bool> {
     let a = resolve(a)?;
     let b = resolve(b)?;
     Ok(a.starts_with(&b) || b.starts_with(&a))
 }
 
-/// Whether `child` resolves to `parent` or a descendant of it.
 pub fn at_or_within(child: &Path, parent: &Path) -> Result<bool> {
     Ok(resolve(child)?.starts_with(resolve(parent)?))
 }
@@ -68,21 +77,19 @@ fn resolve_existing_ancestor(path: &Path) -> Result<PathBuf> {
     loop {
         match fs::symlink_metadata(&probe) {
             Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let name = probe.file_name().ok_or_else(|| {
-                    anyhow!("cannot find an existing ancestor for {}", path.display())
-                })?;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = probe
+                    .file_name()
+                    .ok_or_else(|| Error::NoExistingAncestor(path.to_path_buf()))?;
                 suffix.push(name.to_os_string());
                 if !probe.pop() {
-                    bail!("cannot find an existing ancestor for {}", path.display())
+                    return Err(Error::NoExistingAncestor(path.to_path_buf()));
                 }
             }
-            Err(e) => return Err(e).with_context(|| format!("inspecting {}", probe.display())),
+            Err(e) => return Err(at("inspecting", &probe)(e).into()),
         }
     }
-    let mut resolved = probe
-        .canonicalize()
-        .with_context(|| format!("resolving {}", probe.display()))?;
+    let mut resolved = probe.canonicalize().map_err(at("resolving", &probe))?;
     for part in suffix.into_iter().rev() {
         resolved.push(part);
     }

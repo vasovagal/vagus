@@ -1,23 +1,55 @@
-//! External `vagus-<name>` plugin dispatch + discovery.
-//!
-//! Core spawns `vagus-<name>` as a child, streams its NDJSON events from stdout, renders progress to
-//! stderr, and indexes whatever notes it wrote. See `docs/plugin-contract.md` and ADRs 0010/0011.
-
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
+use thiserror::Error;
 use vagus_plugin_protocol::{self as proto, Event, LogLevel};
 
 use crate::config::Config;
 use crate::index;
 
-/// Dispatch `vagus <name> <rest…>` to `vagus-<name>` on `$PATH` (child + NDJSON event stream).
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("empty plugin invocation")]
+    EmptyInvocation,
+    #[error("unknown subcommand '{name}': no builtin and no '{bin}' on PATH — see 'vagus plugins'")]
+    Unknown { name: String, bin: String },
+    #[error("spawning {bin}")]
+    Spawn { bin: String, source: io::Error },
+    #[error("{bin} has no stdout pipe")]
+    NoStdout { bin: String },
+    #[error("waiting on {bin}")]
+    Wait { bin: String, source: io::Error },
+    #[error("{bin} reported failure{detail}")]
+    Failed { bin: String, detail: String },
+    #[error(transparent)]
+    Index(#[from] index::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl Error {
+    pub fn interrupted(&self) -> Option<&index::Interrupted> {
+        match self {
+            Self::Index(error) => error.interrupted(),
+            Self::EmptyInvocation
+            | Self::Unknown { .. }
+            | Self::Spawn { .. }
+            | Self::NoStdout { .. }
+            | Self::Wait { .. }
+            | Self::Failed { .. }
+            | Self::Io(_) => None,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
 pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
-    let (name, rest) = argv.split_first().context("empty plugin invocation")?;
+    let (name, rest) = argv.split_first().ok_or(Error::EmptyInvocation)?;
     let name = name.to_string_lossy();
     let bin = format!("vagus-{name}");
 
@@ -30,15 +62,21 @@ pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
-            "unknown subcommand '{name}': no builtin and no '{bin}' on PATH — see 'vagus plugins'"
-        ),
-        Err(e) => return Err(e).with_context(|| format!("spawning {bin}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::Unknown {
+                name: name.into_owned(),
+                bin,
+            });
+        }
+        Err(source) => return Err(Error::Spawn { bin, source }),
     };
 
-    let reader = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut out = std::io::stdout();
-    let mut err = std::io::stderr();
+    let Some(stdout) = child.stdout.take() else {
+        return Err(Error::NoStdout { bin });
+    };
+    let reader = BufReader::new(stdout);
+    let mut out = io::stdout();
+    let mut err = io::stderr();
 
     let mut saw_note = false;
     let mut no_index = false;
@@ -54,15 +92,12 @@ pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
                     LogLevel::Warn => "warn",
                     LogLevel::Error => "error",
                 };
-                let _ = writeln!(err, "{tag}: {msg}");
+                relay(&mut err, format_args!("{tag}: {msg}"));
             }
-            Some(Event::Progress { done, total, msg }) => {
-                let _ = match total {
-                    Some(t) => writeln!(err, "  [{done}/{t}] {msg}"),
-                    None => writeln!(err, "  [{done}] {msg}"),
-                };
-            }
-            // Any note (write/append/delete) means the vault changed → an index pass is warranted.
+            Some(Event::Progress { done, total, msg }) => match total {
+                Some(t) => relay(&mut err, format_args!("  [{done}/{t}] {msg}")),
+                None => relay(&mut err, format_args!("  [{done}] {msg}")),
+            },
             Some(Event::Note { .. }) => saw_note = true,
             Some(Event::Result {
                 ok,
@@ -74,27 +109,26 @@ pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
                 result_summary = summary;
                 no_index = ni;
             }
-            // Not a known event → echo verbatim (lets a text-only plugin work unchanged).
-            None => {
-                let _ = writeln!(out, "{line}");
-            }
+            // A line that isn't an event is echoed, so that a text-only plugin works unchanged.
+            None => relay(&mut out, format_args!("{line}")),
         }
     }
 
-    let status = child.wait().with_context(|| format!("waiting on {bin}"))?;
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(source) => return Err(Error::Wait { bin, source }),
+    };
     if !status.success() {
-        // Propagate the plugin's own exit code.
         std::process::exit(status.code().unwrap_or(1));
     }
     if !result_ok {
         let detail = result_summary.map(|s| format!(": {s}")).unwrap_or_default();
-        bail!("{bin} reported failure{detail}");
+        return Err(Error::Failed { bin, detail });
     }
     if let Some(s) = &result_summary {
-        let _ = writeln!(err, "{name}: {s}");
+        relay(&mut err, format_args!("{name}: {s}"));
     }
 
-    // Core-side indexing: the plugin emits `note` events and never re-enters vagus itself.
     if saw_note && !no_index {
         let stats = index::run(cfg, index::IndexMode::AutoRefresh)?;
         if !stats.deferred {
@@ -107,13 +141,21 @@ pub fn dispatch(cfg: &Config, argv: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a reader that closed our output must not stop a plugin halfway through its work"
+)]
+fn relay(to: &mut impl Write, line: fmt::Arguments<'_>) {
+    let _ = writeln!(to, "{line}");
+}
+
 fn export_env(cmd: &mut Command, cfg: &Config) {
     if let Ok(exe) = std::env::current_exe() {
         cmd.env(proto::ENV_VAGUS_BIN, exe);
     }
     cmd.env(proto::ENV_VAULT, &cfg.vault);
     cmd.env(proto::ENV_DATA_DIR, &cfg.data_dir);
-    // XDG-style, to match vagus core's own data dir (~/.local/share even on macOS).
+    // XDG even on macOS, like vagus's own data directory.
     let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")));
@@ -125,16 +167,15 @@ fn export_env(cmd: &mut Command, cfg: &Config) {
     cmd.env(proto::ENV_CONTRACT, proto::CONTRACT_VERSION.to_string());
 }
 
-/// `vagus plugins`: list discovered `vagus-*` executables on `$PATH`. `builtins` is used to flag
-/// plugins that are shadowed by a builtin subcommand (clap matches builtins first).
-pub fn list(builtins: &[String]) -> Result<()> {
+// clap matches builtins first, so a plugin with the same name is shadowed.
+pub fn list(builtins: &[String]) {
     let found = discover();
     if found.is_empty() {
         println!(
             "No plugins found. Drop a `vagus-<name>` executable on your PATH \
              (e.g. `brew install vagus-slack`)."
         );
-        return Ok(());
+        return;
     }
     println!("Plugins (vagus-<name> on PATH):\n");
     for p in &found {
@@ -146,7 +187,6 @@ pub fn list(builtins: &[String]) -> Result<()> {
         };
         println!("  {:<12} {}{desc}{shadow}", p.name, p.path.display());
     }
-    Ok(())
 }
 
 struct Plugin {
@@ -155,8 +195,7 @@ struct Plugin {
 }
 
 impl Plugin {
-    /// Best-effort one-liner via the `__describe` convention. A misbehaving plugin just yields no
-    /// description (no timeout in v1 — plugins are expected to answer instantly).
+    // No timeout: a plugin is expected to answer at once.
     fn describe(&self) -> Option<String> {
         let out = Command::new(&self.path)
             .arg(proto::DESCRIBE_SUBCOMMAND)
@@ -175,7 +214,6 @@ impl Plugin {
     }
 }
 
-/// Every `vagus-<name>` executable on `$PATH`, first-on-PATH winning, sorted by name.
 fn discover() -> Vec<Plugin> {
     let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
     let Some(path) = std::env::var_os("PATH") else {
@@ -191,7 +229,7 @@ fn discover() -> Vec<Plugin> {
             let Some(name) = fname.strip_prefix("vagus-") else {
                 continue;
             };
-            // Skip build artifacts like `vagus-slack.d` and the empty case.
+            // Skips build artifacts such as `vagus-slack.d`.
             if name.is_empty() || name.contains('.') {
                 continue;
             }

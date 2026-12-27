@@ -202,8 +202,9 @@ not cargo-installed — see Build / test / run).
 
 ## Conventions
 
-- Match the surrounding Rust style; keep modules small and single-purpose (`index`, `chunk`, `embed`,
-  `search`, `notes`, `db`, `config`, `cli`).
+- Rust follows [RUST_STYLE.md](https://github.com/xrl/agents/blob/main/RUST_STYLE.md): typed errors,
+  no `anyhow`, no `unwrap`. Its lints are in `Cargo.toml`. Keep modules small and single-purpose
+  (`index`, `chunk`, `embed`, `search`, `notes`, `db`, `config`, `cli`).
 - All data-producing commands support a stable `--json` shape so the skills parse rather than scrape.
 - Commit `Cargo.lock` (this is a binary crate).
 - **Run `cargo fmt` before pushing** — never burn a CI cycle on formatting (`ci.yml` runs

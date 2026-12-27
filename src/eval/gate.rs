@@ -1,12 +1,43 @@
-//! Executable ADR 0025 fusion-promotion gate over two `vagus eval --json` reports.
-
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
 use serde::Serialize;
+use thiserror::Error;
 
 use super::{EvalReport, QueryReport};
+use crate::path_error::{PathError, at};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("parsing eval report {}", path.display())]
+    Parse {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error(
+        "fusion gate requires eval schema {}; got baseline {baseline} and candidate {candidate}",
+        super::REPORT_SCHEMA_VERSION
+    )]
+    Schema { baseline: u32, candidate: u32 },
+    #[error("reports use different label files (labels_sha256 mismatch)")]
+    DifferentLabels,
+    #[error("reports use different corpus/index snapshots")]
+    DifferentIndex,
+    #[error("eval configs differ in fields other than fusion_policy/score_kind")]
+    DifferentConfig,
+    #[error("reports contain different query counts")]
+    DifferentQueryCounts,
+    #[error("query identity mismatch at report position {position}")]
+    DifferentQuery { position: usize },
+    #[error("fusion evidence gate rejected the candidate")]
+    Rejected,
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 const GATE_SCHEMA_VERSION: u32 = 1;
 const CONTRACT: &str = "adr0025-fusion-v1";
@@ -90,45 +121,46 @@ struct GateReport {
 }
 
 fn load(path: &Path) -> Result<EvalReport> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading eval report {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("parsing eval report {}", path.display()))
+    let bytes = std::fs::read(path).map_err(at("reading eval report", path))?;
+    serde_json::from_slice(&bytes).map_err(|source| Error::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn validate_comparable(baseline: &EvalReport, candidate: &EvalReport) -> Result<()> {
     if baseline.schema_version != super::REPORT_SCHEMA_VERSION
         || candidate.schema_version != super::REPORT_SCHEMA_VERSION
     {
-        bail!(
-            "fusion gate requires eval schema {}; got baseline {} and candidate {}",
-            super::REPORT_SCHEMA_VERSION,
-            baseline.schema_version,
-            candidate.schema_version
-        );
+        return Err(Error::Schema {
+            baseline: baseline.schema_version,
+            candidate: candidate.schema_version,
+        });
     }
     if baseline.provenance.labels_sha256 != candidate.provenance.labels_sha256 {
-        bail!("reports use different label files (labels_sha256 mismatch)");
+        return Err(Error::DifferentLabels);
     }
     if baseline.provenance.index != candidate.provenance.index {
-        bail!("reports use different corpus/index snapshots");
+        return Err(Error::DifferentIndex);
     }
 
     let mut candidate_config = candidate.config.clone();
     candidate_config.fusion_policy = baseline.config.fusion_policy.clone();
     candidate_config.score_kind = baseline.config.score_kind.clone();
     if baseline.config != candidate_config {
-        bail!("eval configs differ in fields other than fusion_policy/score_kind");
+        return Err(Error::DifferentConfig);
     }
     if baseline.queries.len() != candidate.queries.len() {
-        bail!("reports contain different query counts");
+        return Err(Error::DifferentQueryCounts);
     }
     for (index, (before, after)) in baseline.queries.iter().zip(&candidate.queries).enumerate() {
         if before.query != after.query
             || before.cohort != after.cohort
             || before.is_negative != after.is_negative
         {
-            bail!("query identity mismatch at report position {}", index + 1);
+            return Err(Error::DifferentQuery {
+                position: index + 1,
+            });
         }
     }
     Ok(())
@@ -422,7 +454,7 @@ pub(super) fn run(baseline_path: &Path, candidate_path: &Path, json: bool) -> Re
         print_human(&report);
     }
     if !report.accepted {
-        bail!("fusion evidence gate rejected the candidate");
+        return Err(Error::Rejected);
     }
     Ok(())
 }

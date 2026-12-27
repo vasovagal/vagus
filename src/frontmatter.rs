@@ -1,16 +1,8 @@
-//! Shared frontmatter ownership and searchable producer-metadata projection.
-//!
-//! Vagus owns lifecycle fields such as `created` and `status`. Every other top-level field accepted
-//! through `add-note --frontmatter-json` has a compact JSON value, which lets indexing distinguish
-//! producer metadata from arbitrary YAML without adding a YAML parser (ADRs 0027/0028).
-
 use serde_json::Value;
 
-/// Keys whose lifecycle belongs to Vagus rather than an external producer.
 pub const VAGUS_OWNED_KEYS: [&str; 6] =
     ["created", "status", "source", "para", "modified", "title"];
 
-/// The deliberately small key grammar accepted at the producer boundary.
 pub fn valid_producer_key(key: &str) -> bool {
     let mut chars = key.chars();
     chars
@@ -23,9 +15,7 @@ pub fn is_vagus_owned(key: &str) -> bool {
     VAGUS_OWNED_KEYS.contains(&key)
 }
 
-/// Turn one non-Vagus top-level JSON field into deterministic, model-friendly searchable text.
-/// Object keys and scalar values are retained, while JSON punctuation is discarded. Whitespace is
-/// normalized so escaped newlines/control whitespace cannot manufacture a derived Markdown shape.
+// Whitespace is collapsed so that an escaped newline can't become Markdown structure.
 pub fn producer_search_text(key: &str, raw_value: &str) -> Option<String> {
     if !valid_producer_key(key) || is_vagus_owned(key) {
         return None;

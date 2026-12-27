@@ -1,20 +1,45 @@
-//! Bundled agent skills, embedded at compile time and installable for Claude Code or Codex.
-//!
-//! Each `SKILL.md` is pulled in with `include_str!` (relative to this file), so the skills version
-//! WITH the binary — `brew install vagus && vagus skills install` is the whole setup, no clone, no
-//! symlink. Editing `skills/<name>/SKILL.md` and rebuilding updates the embedded copy.
-
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::util::sha256_hex;
-use anyhow::{Context, Result};
 use clap::ValueEnum;
+use thiserror::Error;
+
+use crate::path_error::{PathError, at};
+use crate::util::sha256_hex;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("cannot resolve home directory")]
+    NoHome,
+    #[error("skills directory has no parent")]
+    NoParent,
+    #[error("legacy backup directory has a symlink: {}", .0.display())]
+    SymlinkedBackupDir(PathBuf),
+    #[error("backing up {} to {}; original preserved", path.display(), backup.display())]
+    Backup {
+        path: PathBuf,
+        backup: PathBuf,
+        source: io::Error,
+    },
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 pub struct Skill {
     pub name: &'static str,
     pub body: &'static str,
+    legacy: Legacy,
+}
+
+// Exact bytes decide ownership, not a name or a comment that anyone can write.
+struct Legacy {
+    name: &'static str,
+    sha256: &'static [&'static str],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -46,48 +71,42 @@ pub const BUNDLED: &[Skill] = &[
     Skill {
         name: "vagus-create-note",
         body: include_str!("../skills/vagus-create-note/SKILL.md"),
+        legacy: Legacy {
+            name: "create-note",
+            sha256: &[
+                "d9f7a8e2298d3ce6009ac55fd61a47ab9b7fb777152962f0ac97781c3a12955b",
+                "1a5c684f69385101b3ebe9f03e457b3ca56be267116ddb346e4fd37a1415b370",
+            ],
+        },
     },
     Skill {
         name: "vagus-search",
         body: include_str!("../skills/vagus-search/SKILL.md"),
+        legacy: Legacy {
+            name: "search",
+            sha256: &[
+                "94073675bacbac555bf57e2fed451ea495613f2583c7577801e0f5a0e2a4e10e",
+                "28512d5f9a4a1cab68a917ac94fd4ef6635ad6c68acf838b6eb1fc64b335a99d",
+                "924fadae3b692428ef9fee4c3e6a0ed7a243548ed979c04163f5e7064d93236b",
+            ],
+        },
     },
     Skill {
         name: "vagus-process-inbox",
         body: include_str!("../skills/vagus-process-inbox/SKILL.md"),
+        legacy: Legacy {
+            name: "process-inbox",
+            sha256: &[
+                "d1e35bc1f534aa20a94d74a2246af294a81011c462636b4b8819aece75db4ec7",
+                "77a9e48d3861ae9d8d19ab6ec3a11b7c5adbb2ff2f1f9fd6b6439cb09eb297c2",
+            ],
+        },
     },
 ];
 
-// Verified source snapshots from 202b663 (v0.14.1), 1cac509 and e519bf7. Exact bytes,
-// not a generic name or a forgeable source comment, determine migration ownership.
-const LEGACY: &[(&str, &[&str])] = &[
-    (
-        "create-note",
-        &[
-            "d9f7a8e2298d3ce6009ac55fd61a47ab9b7fb777152962f0ac97781c3a12955b",
-            "1a5c684f69385101b3ebe9f03e457b3ca56be267116ddb346e4fd37a1415b370",
-        ],
-    ),
-    (
-        "search",
-        &[
-            "94073675bacbac555bf57e2fed451ea495613f2583c7577801e0f5a0e2a4e10e",
-            "28512d5f9a4a1cab68a917ac94fd4ef6635ad6c68acf838b6eb1fc64b335a99d",
-            "924fadae3b692428ef9fee4c3e6a0ed7a243548ed979c04163f5e7064d93236b",
-        ],
-    ),
-    (
-        "process-inbox",
-        &[
-            "d1e35bc1f534aa20a94d74a2246af294a81011c462636b4b8819aece75db4ec7",
-            "77a9e48d3861ae9d8d19ab6ec3a11b7c5adbb2ff2f1f9fd6b6439cb09eb297c2",
-        ],
-    ),
-];
-
-/// Retire only known regular legacy files, after the replacement skill is installed.
-/// Unknown edits and symlinks (including parents) stay untouched even with --force.
-fn retire_legacy(root: &Path, name: &str) -> Result<()> {
-    let old_name = name.strip_prefix("vagus-").expect("bundled skill prefix");
+// Edited files and symlinks stay, even with --force.
+fn retire_legacy(root: &Path, legacy: &Legacy) -> Result<()> {
+    let old_name = legacy.name;
     let path = root.join(old_name).join("SKILL.md");
     let warn = || {
         eprintln!(
@@ -102,7 +121,7 @@ fn retire_legacy(root: &Path, name: &str) -> Result<()> {
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
+        Err(e) => return Err(at("inspecting", &path)(e).into()),
     };
     if !metadata.is_file() {
         warn();
@@ -110,56 +129,47 @@ fn retire_legacy(root: &Path, name: &str) -> Result<()> {
     }
     let body = std::fs::read(&path)?;
     let digest = sha256_hex(&body);
-    let known = LEGACY
-        .iter()
-        .any(|(n, hashes)| *n == old_name && hashes.contains(&digest.as_str()));
-    if !known {
+    if !legacy.sha256.contains(&digest.as_str()) {
         warn();
         return Ok(());
     }
 
-    // A sibling directory with no SKILL.md files is outside the skills discovery tree.
-    // create_new refuses collisions, including dangling symlinks; no old backup is overwritten.
+    // Skill discovery doesn't read a sibling directory, and `create_new` never overwrites an old
+    // backup.
     let backup_dir = root
         .parent()
-        .context("skills directory has no parent")?
+        .ok_or(Error::NoParent)?
         .join(".vagus-skill-backups");
-    anyhow::ensure!(
-        !backup_dir.ancestors().any(is_symlink),
-        "legacy backup directory has a symlink: {}",
-        backup_dir.display()
-    );
+    if backup_dir.ancestors().any(is_symlink) {
+        return Err(Error::SymlinkedBackupDir(backup_dir));
+    }
     std::fs::create_dir_all(&backup_dir)?;
     let backup = backup_dir.join(format!("{old_name}.SKILL.md.bak"));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&backup)
-        .with_context(|| {
-            format!(
-                "backing up {} to {}; original preserved",
-                path.display(),
-                backup.display()
-            )
+        .map_err(|source| Error::Backup {
+            path: path.clone(),
+            backup: backup.clone(),
+            source,
         })?;
     file.write_all(&body)?;
     file.sync_all()?;
-    std::fs::remove_file(&path).with_context(|| format!("retiring {}", path.display()))?;
+    std::fs::remove_file(&path).map_err(at("retiring", &path))?;
     println!(
         "  retired legacy {} (backup: {})",
         path.display(),
         backup.display()
     );
-    // Leave the directory and all companion files alone.
     Ok(())
 }
 
-/// Resolve the skills dir: `--dir` override, then the selected agent's config env/default.
 pub fn skills_dir(agent: Agent, override_dir: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(d) = override_dir {
         return Ok(d);
     }
-    let home = dirs::home_dir().context("cannot resolve home directory")?;
+    let home = dirs::home_dir().ok_or(Error::NoHome)?;
     let get_env = |key: &str| std::env::var_os(key);
     Ok(default_skills_dir(agent, &home, get_env))
 }
@@ -187,17 +197,11 @@ fn is_symlink(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The `description:` line from a SKILL.md's YAML frontmatter, if any.
 fn description(body: &str) -> Option<&str> {
     body.lines()
         .find_map(|l| l.strip_prefix("description:").map(str::trim))
 }
 
-/// Write the bundled skills into the resolved skills dir.
-///
-/// Per skill (safe + idempotent): a symlinked target is skipped (protects the repo dev symlinks)
-/// unless `--force`; an identical file is left alone; a divergent file is backed up to `SKILL.md.bak`
-/// (unless `--force`) then overwritten; a missing file is created.
 pub fn install(agent: Agent, override_dir: Option<PathBuf>, force: bool) -> Result<()> {
     let root = std::path::absolute(skills_dir(agent, override_dir)?)?;
     println!(
@@ -216,39 +220,38 @@ pub fn install(agent: Agent, override_dir: Option<PathBuf>, force: bool) -> Resu
                 println!("  skipped (symlink)  {}", sdir.display());
                 continue;
             }
-            // --force: replace the symlink with a real install (unlink, don't follow into the target).
+            // Unlinked, never followed into its target.
             if is_symlink(&sdir) {
-                let _ = std::fs::remove_file(&sdir);
+                std::fs::remove_file(&sdir).map_err(at("replacing symlink", &sdir))?;
             } else {
-                let _ = std::fs::remove_file(&path);
+                std::fs::remove_file(&path).map_err(at("replacing symlink", &path))?;
             }
         }
 
-        std::fs::create_dir_all(&sdir).with_context(|| format!("creating {}", sdir.display()))?;
+        std::fs::create_dir_all(&sdir).map_err(at("creating", &sdir))?;
         let action = match std::fs::read_to_string(&path) {
             Ok(cur) if cur == s.body => {
                 println!("  up to date  {}", path.display());
-                retire_legacy(&root, s.name)?;
+                retire_legacy(&root, &s.legacy)?;
                 continue;
             }
             Ok(_) if !force => {
                 std::fs::rename(&path, sdir.join("SKILL.md.bak"))
-                    .with_context(|| format!("backing up {}", path.display()))?;
+                    .map_err(at("backing up", &path))?;
                 "updated (backed up to SKILL.md.bak)"
             }
             Ok(_) => "updated",
             Err(_) => "installed",
         };
-        std::fs::write(&path, s.body).with_context(|| format!("writing {}", path.display()))?;
+        std::fs::write(&path, s.body).map_err(at("writing", &path))?;
         println!("  {action}  {}", path.display());
-        retire_legacy(&root, s.name)?;
+        retire_legacy(&root, &s.legacy)?;
     }
 
     println!("({})", agent.activation_hint());
     Ok(())
 }
 
-/// List the bundled skills + their install status in the selected agent's default skills dir.
 pub fn list(agent: Agent) -> Result<()> {
     let root = skills_dir(agent, None)?;
     println!(
@@ -503,8 +506,6 @@ mod tests {
                 s.name
             );
         }
-        // The search skill must record usage ticks (ADR 0021) — a `tick` command rename without a
-        // SKILL.md update fails here at build time.
         let search = BUNDLED.iter().find(|s| s.name == "vagus-search").unwrap();
         assert!(
             search.body.contains("--tick-provenance"),

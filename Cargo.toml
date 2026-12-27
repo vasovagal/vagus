@@ -12,9 +12,7 @@ repository = "https://github.com/vasovagal/vagus"
 readme = "README.md"
 keywords = ["search", "notes", "second-brain", "para", "markdown"]
 categories = ["command-line-utilities", "text-processing"]
-# Ship only what's needed to build the binary; keep repo-meta (docs, design ADRs,
-# Homebrew formula, CI) out of the crates.io tarball. `skills/` stays — it is
-# embedded into the binary via include_str! in src/skills.rs.
+# `skills/` ships because the binary embeds it.
 exclude = [
     "design/",
     "docs/",
@@ -26,20 +24,15 @@ exclude = [
 ]
 
 [features]
-# `generate` ships the tier-1 local generative rewriter (candle + a Qwen3 GGUF). Default-on so
-# `cargo install` / release binaries include it; build `--no-default-features` for a lean,
-# candle-free binary (ADR 0016). The rewriter degrades gracefully when absent.
 default = ["generate"]
 generate = ["dep:candle-core", "dep:candle-transformers", "dep:hf-hub", "dep:tokenizers"]
 
 [dependencies]
-vagus-plugin-protocol = { path = "crates/vagus-plugin-protocol", version = "0.1.0" }
-anyhow = "1.0.102"
+vagus-plugin-protocol = { path = "crates/vagus-plugin-protocol", version = "0.2.0" }
 chrono = { version = "0.4.44", default-features = false, features = ["clock"] }
 clap = { version = "4.6.1", features = ["derive"] }
 dirs = "6.0.0"
 fastembed = "5.14.0"
-# SIGINT handling for graceful, resumable index runs (ADR 0029). Already in the lockfile via tantivy etc.
 libc = "0.2.186"
 pulldown-cmark = "0.13.4"
 rusqlite = { version = "0.40", features = ["bundled"] }
@@ -47,47 +40,51 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.11.0"
 tantivy = "0.26.1"
-# Embedded HNSW vector index (ADR 0019), statically linked via cxx-build — no cmake, no bindgen, no
-# prebuilt download; needs a C++17 toolchain (same class as `ort`). Default features keep the in-binary
-# SIMD (`numkong`, runtime CPU-feature dispatch — no dlopen, static-link-safe) and leave `openmp` OFF;
-# `openmp` would emit `rustc-link-lib=dylib=omp` and break the self-contained binary (G13). Pinned exact;
-# Cargo.lock also pins the transitive `numkong`. Re-verify the artifact with `otool -L`/`ldd` (G13).
+# `openmp` stays off: it would link a dylib into the self-contained binary.
 usearch = "=2.25.3"
 terminal_size = "0.4"
+thiserror = "2.0.18"
 walkdir = "2.5.0"
-# tier-1 local generative rewriter (ADR 0016), behind the `generate` feature. CPU by default (no
-# ort/onnxruntime conflict; self-contained binary preserved — G13); macOS additionally enables the
-# Metal GPU backend below. hf-hub/tokenizers are pinned to fastembed's lines (0.5 / 0.22) so Cargo
-# unifies them — do NOT bump to hf-hub 1.x.
+# hf-hub and tokenizers stay on fastembed's versions, so that Cargo builds one of each.
 candle-core = { version = "0.10.2", optional = true }
 candle-transformers = { version = "0.10.2", optional = true }
-# sync (ureq) backend only — avoid dragging in hf-hub's async tokio/reqwest extras (fastembed already
-# pulls reqwest/native-tls via its own hf-hub feature; we don't need the async stack on top).
 hf-hub = { version = "0.5", optional = true, default-features = false, features = ["ureq"] }
 tokenizers = { version = "0.22", optional = true }
 
-# macOS: enable candle's Metal backend so the quantized rewriter decodes on the Apple GPU instead of
-# the CPU `gemm` (a large speedup for the autoregressive decode — ADR 0016). Cargo feature-unions this
-# with the base candle deps above, so it only adds `metal` on macOS; the Linux release targets and the
-# `--no-default-features` lean lane compile exactly as before. The binary stays self-contained —
-# Metal.framework is a macOS system framework (ADR 0014/G13). Falls back to CPU at runtime if Metal
-# can't initialize (see `rewrite::select_device`).
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.10.2", optional = true, features = ["metal"] }
 candle-transformers = { version = "0.10.2", optional = true, features = ["metal"] }
 
-# Release-binary size/codegen. The shipped v0.13.0 artifact was 55.5 MB on linux-x86_64 under the
-# default profile; ~11 MB of that was `.symtab`/`.strtab` symbol names that a released CLI has no use
-# for. Stripping and single-CGU ThinLTO cut the artifact without touching what it links: G13's
-# self-contained property is about linkage, not symbols, so `otool -L`/`ldd` must still show system
-# dylibs only after any change here — re-verify alongside the usual `ort`/usearch/platform bumps.
-#   strip          symbol table only; there is no debuginfo in the default release profile anyway.
-#                  Costs backtrace quality in release builds (dev/test profiles are untouched).
-#   lto/cgu        cross-crate inlining + dedup of the generic instantiations that dominate `.text`
-#                  (candle `gemm`, tantivy, serde). Rust-side only — the static C++ (onnxruntime,
-#                  usearch) is unaffected, no `-Clinker-plugin-lto`. Buys size at release build time;
-#                  `ci.yml` tests on the dev profile and `release.yml` doesn't re-run them (Law 3).
+# Stripping and ThinLTO cut the Linux binary, which was 55.5 MB, and change nothing it links.
 [profile.release]
 strip = "symbols"
 lto = "thin"
 codegen-units = 1
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+map_err_ignore = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+await_holding_invalid_type = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "deny"
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+clone_on_ref_ptr = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
+[lints]
+workspace = true

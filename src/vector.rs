@@ -1,61 +1,53 @@
-//! Vector index backend (ADR 0019).
-//!
-//! Semantic / hybrid search ranks chunks by cosine similarity. The backend is an embedded **usearch**
-//! HNSW index, statically linked into the binary (no daemon, no dylib to fetch — G13/ADR 0014), with
-//! an **exact brute-force** backend kept as the test oracle, the <10k-chunk automatic path, and the
-//! `--exact` escape hatch. The `.usearch` sidecar lives OUTSIDE iCloud (G1) and is a pure derived
-//! cache (G2):
-//! the authoritative copy of every vector is the f32 BLOB column in `meta.db`, so the index is always
-//! rebuildable from SQLite with no re-embed.
-//!
-//! Both backends expose the same [`VectorIndex::search`] seam returning `(vec_key, cosine)`; the search
-//! module resolves keys back to chunk ids ([`Db::chunk_ids_for_keys`]) and feeds the ranked list into
-//! RRF / rerank unchanged (G7/G8 — fusion never sees the backend choice).
-//!
-//! **Metric:** vectors are L2-normalized at insert (G7), so inner product == cosine. usearch's `IP`
-//! distance is `1 - dot`, hence `cosine = 1.0 - distance`.
+use std::path::{Path, PathBuf};
 
-use std::path::Path;
-
-use anyhow::{Context, Result};
+use thiserror::Error;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 use crate::config::{Config, EMBED_DIMS};
-use crate::db::Db;
+use crate::db::{self, Db};
 use crate::util::key_for;
 
-/// HNSW build parameters, sized for up to ~1M vectors (ADR 0019). `F32` quantization keeps full
-/// precision (no recall loss); the f32 BLOBs stay authoritative regardless of this.
+type Cause = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("usearch: {action}")]
+    Index { action: &'static str, source: Cause },
+    #[error("usearch: {action} {}", path.display())]
+    File {
+        action: &'static str,
+        path: PathBuf,
+        source: Cause,
+    },
+    #[error(transparent)]
+    Usearch(Cause),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
 const CONNECTIVITY: usize = 16;
 const EXPANSION_ADD: usize = 128;
 const EXPANSION_SEARCH: usize = 64;
 
-/// Below this many embedded chunks an exact scan adds only a small fraction of query wall time while
-/// avoiding measurable ANN misses. The 4,023-chunk corpus audit in ADR 0019 measured ~43 ms median
-/// overhead on a ~1 s command; 10k keeps matrix memory near 30 MiB.
+// Below this an exact scan adds about 40 ms to a one-second command and never misses a neighbour.
 pub const EXACT_SCAN_CUTOFF: usize = 10_000;
 
 fn use_exact_scan(embedded: usize, forced: bool) -> bool {
     forced || embedded < EXACT_SCAN_CUTOFF
 }
 
-/// Query-time seam: a ranked source of `(vec_key, cosine)` for a normalized query vector. Implemented
-/// by both backends; consumed by `search.rs` and never by `rrf()` (G8).
 pub trait VectorIndex {
     fn search(&self, query: &[f32], k: usize) -> Result<Vec<(u64, f32)>>;
-    /// Stable diagnostic name used by the eval report; never affects ranking.
     fn backend_name(&self) -> &'static str;
     fn len(&self) -> usize;
-    #[allow(dead_code)] // paired with `len` (clippy::len_without_is_empty); handy for callers/tests
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 fn options(dims: usize) -> IndexOptions {
     IndexOptions {
         dimensions: dims,
-        metric: MetricKind::IP, // normalized vectors ⇒ IP == cosine; usearch IP distance = 1 - dot
+        metric: MetricKind::IP, // normalized vectors, so inner product is cosine
         quantization: ScalarKind::F32,
         connectivity: CONNECTIVITY,
         expansion_add: EXPANSION_ADD,
@@ -64,76 +56,98 @@ fn options(dims: usize) -> IndexOptions {
     }
 }
 
-// ---------------------------------------------------------------------------
-// usearch HNSW backend
-// ---------------------------------------------------------------------------
-
-/// Embedded HNSW index. Use [`UsearchIndex::view`] for read-only mmap'd querying (fast cold-start) and
-/// [`UsearchIndex::open_writable`] / [`UsearchIndex::rebuild_from_db`] for the indexer's mutations.
 pub struct UsearchIndex {
     index: Index,
 }
 
 impl UsearchIndex {
-    /// Open an existing sidecar read-only via mmap (`view`) — instant cold-start for querying.
     pub fn view(path: &Path, dims: usize) -> Result<Self> {
-        let index = Index::new(&options(dims)).context("usearch: create index")?;
+        let index = Index::new(&options(dims)).map_err(|source| Error::Index {
+            action: "create index",
+            source: Box::new(source),
+        })?;
         index
             .view(&path.to_string_lossy())
-            .with_context(|| format!("usearch: view {}", path.display()))?;
+            .map_err(|source| Error::File {
+                action: "view",
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            })?;
         Ok(Self { index })
     }
 
-    /// Open for mutation: load an existing sidecar fully into RAM if present, else start empty.
     pub fn open_writable(path: &Path, dims: usize) -> Result<Self> {
-        let index = Index::new(&options(dims)).context("usearch: create index")?;
+        let index = Index::new(&options(dims)).map_err(|source| Error::Index {
+            action: "create index",
+            source: Box::new(source),
+        })?;
         if path.exists() {
             index
                 .load(&path.to_string_lossy())
-                .with_context(|| format!("usearch: load {}", path.display()))?;
+                .map_err(|source| Error::File {
+                    action: "load",
+                    path: path.to_path_buf(),
+                    source: Box::new(source),
+                })?;
         }
         Ok(Self { index })
     }
 
-    /// Build a fresh index from every f32 BLOB in the DB (no re-embed). The one-time backfill / reindex
-    /// path: keys are derived from chunk ids, so this is a pure repack of the authoritative vectors.
     pub fn rebuild_from_db(db: &Db, dims: usize) -> Result<Self> {
         let all = db.all_embeddings()?;
-        let index = Index::new(&options(dims)).context("usearch: create index")?;
-        index.reserve(all.len().max(1))?;
+        let index = Index::new(&options(dims)).map_err(|source| Error::Index {
+            action: "create index",
+            source: Box::new(source),
+        })?;
+        index
+            .reserve(all.len().max(1))
+            .map_err(|source| Error::Usearch(Box::new(source)))?;
         for (id, vec) in &all {
             if vec.len() == dims {
-                index.add(key_for(id), vec)?;
+                index
+                    .add(key_for(id), vec)
+                    .map_err(|source| Error::Usearch(Box::new(source)))?;
             }
         }
         Ok(Self { index })
     }
 
-    /// Grow capacity geometrically so a run of `add`s doesn't reallocate every call.
     fn ensure_capacity(&self, additional: usize) -> Result<()> {
         let needed = self.index.size() + additional;
         if needed > self.index.capacity() {
-            self.index.reserve(needed.next_power_of_two().max(1024))?;
+            self.index
+                .reserve(needed.next_power_of_two().max(1024))
+                .map_err(|source| Error::Usearch(Box::new(source)))?;
         }
         Ok(())
     }
 
     pub fn add(&self, key: u64, vec: &[f32]) -> Result<()> {
         self.ensure_capacity(1)?;
-        self.index.add(key, vec).context("usearch: add")?;
+        self.index.add(key, vec).map_err(|source| Error::Index {
+            action: "add",
+            source: Box::new(source),
+        })?;
         Ok(())
     }
 
-    /// Remove a key if present. usearch returns the count removed; an absent key (count 0) is fine.
+    // An absent key is fine: usearch returns 0.
     pub fn remove(&self, key: u64) -> Result<()> {
-        self.index.remove(key).context("usearch: remove")?;
+        self.index.remove(key).map_err(|source| Error::Index {
+            action: "remove",
+            source: Box::new(source),
+        })?;
         Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.index
             .save(&path.to_string_lossy())
-            .with_context(|| format!("usearch: save {}", path.display()))?;
+            .map_err(|source| Error::File {
+                action: "save",
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            })?;
         Ok(())
     }
 }
@@ -143,15 +157,17 @@ impl VectorIndex for UsearchIndex {
         if self.index.size() == 0 || k == 0 {
             return Ok(Vec::new());
         }
-        let m = self.index.search(query, k).context("usearch: search")?;
+        let m = self.index.search(query, k).map_err(|source| Error::Index {
+            action: "search",
+            source: Box::new(source),
+        })?;
         let mut hits: Vec<(u64, f32)> = m
             .keys
             .into_iter()
             .zip(m.distances)
-            .map(|(key, dist)| (key, 1.0 - dist)) // IP distance = 1 - dot; normalized ⇒ cosine
+            .map(|(key, dist)| (key, 1.0 - dist)) // usearch's IP distance is 1 - dot
             .collect();
-        // usearch does not promise a secondary order for equal distances. Match the exact oracle's
-        // stable, opaque-key tie-break so vector rank and downstream RRF are process-independent.
+        // usearch doesn't order equal distances, so this matches the exact scan's order.
         hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         Ok(hits)
     }
@@ -165,16 +181,9 @@ impl VectorIndex for UsearchIndex {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Exact brute-force backend (oracle / fallback / --exact)
-// ---------------------------------------------------------------------------
-
-/// Exact cosine via a contiguous in-RAM f32 matrix loaded once from the BLOBs. Bounded top-k via
-/// `select_nth_unstable` (no full sort over N). This is the ground-truth oracle for the recall test,
-/// the automatic fallback when the sidecar is missing, the <10k path, and `--exact` in every mode.
 pub struct BruteForceIndex {
     keys: Vec<u64>,
-    mat: Vec<f32>, // row-major, keys.len() × dims
+    mat: Vec<f32>, // row-major, keys.len() x dims
     dims: usize,
 }
 
@@ -204,7 +213,7 @@ impl VectorIndex for BruteForceIndex {
             .enumerate()
             .map(|(i, &key)| {
                 let row = &self.mat[i * self.dims..(i + 1) * self.dims];
-                let dot: f32 = row.iter().zip(query).map(|(a, b)| a * b).sum(); // normalized ⇒ cosine
+                let dot: f32 = row.iter().zip(query).map(|(a, b)| a * b).sum();
                 (key, dot)
             })
             .collect();
@@ -227,27 +236,19 @@ impl VectorIndex for BruteForceIndex {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Factory
-// ---------------------------------------------------------------------------
-
-/// Choose the query-time backend. Exact brute force when `exact` is forced, when the sidecar is
-/// missing, or below the exact cutoff; otherwise the mmap'd usearch HNSW view. Any usearch open error
-/// falls back to brute force so search never hard-fails (G2: the BLOBs are always sufficient).
+// Any sidecar error falls back to an exact scan: SQLite always holds every vector.
 pub fn open_for_search(cfg: &Config, db: &Db, exact: bool) -> Result<Box<dyn VectorIndex>> {
     let path = cfg.vector_path();
     let embedded = db.count("SELECT count(*) FROM chunks WHERE embedding IS NOT NULL")? as usize;
     if !use_exact_scan(embedded, exact) && path.exists() {
         match UsearchIndex::view(&path, EMBED_DIMS) {
             Ok(idx) => return Ok(Box::new(idx)),
-            Err(_) => { /* fall through to the exact backend */ }
+            Err(error) => eprintln!("vagus: scanning every vector: {error}"),
         }
     }
     Ok(Box::new(BruteForceIndex::load(db, EMBED_DIMS)?))
 }
 
-/// Resolve the same query-time selector and fallback as search, returning only its stable diagnostic
-/// name. Used once per `vagus eval` run to pin whether a report measured exact cosine or usearch.
 pub fn backend_name_for_search(cfg: &Config, db: &Db, exact: bool) -> Result<&'static str> {
     Ok(open_for_search(cfg, db, exact)?.backend_name())
 }
@@ -274,21 +275,19 @@ mod tests {
         }
     }
 
-    /// Deterministic pseudo-random normalized vectors (no `rand` dep, no `Math.random`).
     fn fixture(n: usize, dims: usize) -> Vec<(u64, Vec<f32>)> {
         let mut out = Vec::with_capacity(n);
         let mut state: u64 = 0x9e3779b97f4a7c15;
         for i in 0..n {
             let mut v = vec![0.0f32; dims];
             for x in v.iter_mut() {
-                // xorshift64
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
                 *x = ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
             }
             normalize(&mut v);
-            out.push((i as u64 + 1, v)); // keys are 1-based (0 is a valid-but-avoid sentinel)
+            out.push((i as u64 + 1, v));
         }
         out
     }
@@ -307,7 +306,6 @@ mod tests {
         let dims = 64;
         let data = fixture(3_000, dims);
 
-        // Build a usearch index directly (no DB) over the fixture.
         let index = Index::new(&options(dims)).unwrap();
         index.reserve(data.len()).unwrap();
         for (key, v) in &data {
@@ -317,11 +315,9 @@ mod tests {
 
         let mut total = 0usize;
         let mut hit = 0usize;
-        // Use the first 50 vectors as queries; each must retrieve at least itself + neighbours.
         for (qkey, q) in data.iter().take(50) {
             let exact = brute_topk(&data, q, 10);
             let got = usearch.search(q, 10).unwrap();
-            // cosine sign: the top hit for a query that IS in the set must be itself with cosine ≈ 1.
             let (top_key, top_cos) = got[0];
             assert_eq!(
                 top_key, *qkey,
@@ -343,9 +339,8 @@ mod tests {
         assert!(recall >= 0.98, "recall@10 = {recall} (< 0.98)");
     }
 
-    /// Reproducible near-cutoff timing fixture for ADR 0019/N4. Ignored in CI because it writes a
-    /// ~30 MiB SQLite matrix and is evidence tooling, not a correctness gate. Run with:
-    /// `cargo test --release benchmark_exact_backend_at_cutoff -- --ignored --nocapture`.
+    // Timing evidence for the cutoff: cargo test --release benchmark_exact_backend_at_cutoff --
+    // --ignored --nocapture
     #[test]
     #[ignore = "manual vector-cutoff benchmark"]
     fn benchmark_exact_backend_at_cutoff() {

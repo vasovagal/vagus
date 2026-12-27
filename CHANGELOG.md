@@ -9,6 +9,16 @@ entries above it accumulate under **Unreleased** until the next `vX.Y.Z` tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **Failures that vagus used to hide are now reported.** On stderr: a similar-notes search that failed
+  under `vagus file --suggest`, an unreadable vector index (search still falls back to scanning every
+  vector), and a `--smart` expansion that couldn't be cached or read back. As errors: a database that
+  can't be read while vagus looks up its settings, and an old full-text or vector index that
+  `vagus reindex` can't remove. Other messages, exit codes and all `--json` output are unchanged.
+- **`vagus-plugin-protocol` and `vagus-plugin` 0.2.0:** `Event::to_line` returns a `Result`. The wire
+  format is unchanged.
+
 ### Fixed
 
 - **The Linux x86_64 build starts on Ubuntu 24.04 again.** 0.15.1 needs glibc 2.43, because GitHub's

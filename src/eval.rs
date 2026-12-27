@@ -1,27 +1,17 @@
-//! Retrieval-quality evaluation (`vagus eval`; ADR 0024 / G27).
-//!
-//! The harness scores a fixed, already-built local index against vault-specific JSONL qrels. It is
-//! deliberately **exhaustive pre-tidy**: it calls [`search::query`] directly, so ADR 0023's adaptive
-//! presentation cutoff cannot make a fusion experiment look better by returning fewer notes. Reports
-//! pin the labels, corpus-content fingerprint, index/model identities, exact/ANN backend, and search
-//! options needed to compare runs. Top-score summaries are diagnostics within one identical config,
-//! never calibrated probabilities.
-//!
-//! This is a batch/offline command. Vector and reranked modes currently load their local model(s) per
-//! query through the shared search API; no network or background process is introduced. The sibling
-//! `eval-gate` command implements ADR 0025's fixed, paired fusion-promotion contract.
-
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path};
+use std::num::ParseIntError;
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{self, Db};
+use crate::path_error::{PathError, at};
+use crate::rerank;
 use crate::scope::Scope;
-use crate::search::{self, Mode};
-use crate::util::{corpus_fingerprint, executable_fingerprint, sha256_hex};
+use crate::search::{self, Mode, Query};
+use crate::util::{FingerprintError, corpus_fingerprint, executable_fingerprint, sha256_hex};
 use crate::vector;
 
 mod gate;
@@ -30,16 +20,110 @@ const REPORT_SCHEMA_VERSION: u32 = 2;
 const MAX_EVAL_K: usize = 1_000;
 const RESULT_POLICY: &str = "note_level_exhaustive_pre_tidy";
 
-// --- label file --------------------------------------------------------------------------------
+#[derive(Debug, Error)]
+pub enum LabelError {
+    #[error("qrel path must be a normalized vault-relative .md path: {0:?}")]
+    Path(String),
+    #[error("query must not be empty")]
+    EmptyQuery,
+    #[error("cohort must be 1-64 ASCII letters/digits/'-'/ '_' characters")]
+    Cohort,
+    #[error("grade {grade} out of range for {path:?} (expected 0-3)")]
+    Grade { grade: u8, path: String },
+    #[error("duplicate qrel path {0:?}")]
+    DuplicatePath(String),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
 
-/// One parsed qrel line. Positive grades live in `relevant`; `judged_paths` also retains grade-zero
-/// entries so a stale/typoed path is never silently treated as a retrieval miss.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("labels line {line}")]
+    Label { line: usize, source: LabelError },
+    #[error("labels line {line}: duplicate query {query:?}")]
+    DuplicateQuery { line: usize, query: String },
+    #[error("label file contains no queries")]
+    NoQueries,
+    #[error("qrel path {path:?} for query {query:?} is not present in the current index")]
+    NotIndexed { path: String, query: String },
+    #[error(
+        "qrel path {path:?} for query {query:?} has no retrievable chunks in the current index"
+    )]
+    NoChunks { path: String, query: String },
+    #[error("index changed during eval; discard the run and retry against a fixed index")]
+    IndexChanged,
+    #[error("--k must be between 1 and {MAX_EVAL_K}")]
+    KOutOfRange,
+    #[error("{flag} requires --mode hybrid or --mode vec")]
+    NeedsCosine { flag: &'static str },
+    #[error("--rerank-context requires --rerank")]
+    ContextWithoutRerank,
+    #[error("internal eval error: note-level search returned duplicate paths")]
+    DuplicateHits,
+    #[error("search returned a non-finite top score for query {query:?}")]
+    NonFiniteScore { query: String },
+    #[error(transparent)]
+    Gate(#[from] gate::Error),
+    #[error(transparent)]
+    Search(#[from] search::Error),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+    #[error(transparent)]
+    Vector(#[from] vector::Error),
+    #[error(transparent)]
+    Rerank(#[from] rerank::Error),
+    #[error(transparent)]
+    Fingerprint(#[from] FingerprintError),
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Error)]
+pub enum KError {
+    #[error("k must be an integer")]
+    NotInteger(#[source] ParseIntError),
+    #[error("k must be between 1 and {MAX_EVAL_K}")]
+    OutOfRange,
+}
+
+#[derive(clap::Args)]
+pub struct EvalArgs {
+    /// JSONL labels: one query and its relevant vault-relative note paths per line.
+    pub labels: PathBuf,
+    /// Requested result depth. Metrics are P@k, R@k, RR@k/MRR@k, and optional nDCG@k.
+    #[arg(long, default_value = "10", value_parser = parse_positive_k)]
+    pub k: usize,
+    /// Which retriever(s) to evaluate.
+    #[arg(long, value_enum, default_value_t = Mode::Hybrid)]
+    pub mode: Mode,
+    /// Evaluate the cross-encoder ordering (its capped-prefix policy is recorded in provenance).
+    #[arg(long)]
+    pub rerank: bool,
+    /// Give the evaluated reranker up to N adjacent chunks on each side (0-2). Requires --rerank.
+    #[arg(long, default_value_t = 0, value_parser = crate::rerank::parse_context_radius)]
+    pub rerank_context: usize,
+    /// Force the exact cosine oracle; otherwise the normal scale-selected backend is recorded.
+    #[arg(long)]
+    pub exact: bool,
+    /// Report the top hit's bounded semantic relevance diagnostic instead of its mode score.
+    /// Unsupported with --mode bm25; ranking and metrics are unchanged (ADR 0026).
+    #[arg(long)]
+    pub relevance: bool,
+    /// Emit stable schema-versioned JSON rather than the human table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+// Grade-zero paths stay in `judged_paths`, so that a stale path isn't read as a retrieval miss.
 struct Label {
     query: String,
     cohort: Option<String>,
     relevant: HashMap<String, u8>,
     judged_paths: Vec<String>,
-    /// True when this positive query used the graded-object form; only those lines define nDCG.
     has_grades: bool,
 }
 
@@ -53,10 +137,8 @@ impl Label {
 #[serde(deny_unknown_fields)]
 struct RawLabel {
     query: String,
-    /// Optional for exploratory eval; ADR 0025's promotion gate requires a non-empty cohort on every
-    /// positive query so one query family cannot hide another's regression.
     cohort: Option<String>,
-    // Missing/misspelled `relevant` is a hard error. A negative probe must explicitly use `[]`.
+    // No default: a negative probe has to say `[]`.
     relevant: Vec<RawRelevant>,
 }
 
@@ -67,8 +149,6 @@ struct RawGraded {
     grade: u8,
 }
 
-/// A bare path has grade 1. In the object form, grade 0 means judged non-relevant and 1–3 means
-/// relevant. Unknown object keys are rejected by `RawGraded` rather than ignored.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawRelevant {
@@ -76,23 +156,23 @@ enum RawRelevant {
     Graded(RawGraded),
 }
 
-fn validate_label_path(path: &str) -> Result<()> {
+fn validate_label_path(path: &str) -> std::result::Result<(), LabelError> {
     let p = Path::new(path);
     if path.is_empty()
         || p.is_absolute()
         || p.extension().and_then(|x| x.to_str()) != Some("md")
         || p.components().any(|c| !matches!(c, Component::Normal(_)))
     {
-        bail!("qrel path must be a normalized vault-relative .md path: {path:?}");
+        return Err(LabelError::Path(path.to_owned()));
     }
     Ok(())
 }
 
-fn parse_label(line: &str) -> Result<Label> {
+fn parse_label(line: &str) -> std::result::Result<Label, LabelError> {
     let raw: RawLabel = serde_json::from_str(line)?;
     let query = raw.query.trim();
     if query.is_empty() {
-        bail!("query must not be empty");
+        return Err(LabelError::EmptyQuery);
     }
 
     let cohort = raw
@@ -105,7 +185,7 @@ fn parse_label(line: &str) -> Result<Label> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
     }) {
-        bail!("cohort must be 1-64 ASCII letters/digits/'-'/ '_' characters");
+        return Err(LabelError::Cohort);
     }
 
     let mut relevant = HashMap::new();
@@ -122,10 +202,10 @@ fn parse_label(line: &str) -> Result<Label> {
         };
         validate_label_path(&path)?;
         if grade > 3 {
-            bail!("grade {grade} out of range for {path:?} (expected 0-3)");
+            return Err(LabelError::Grade { grade, path });
         }
         if !seen.insert(path.clone()) {
-            bail!("duplicate qrel path {path:?}");
+            return Err(LabelError::DuplicatePath(path));
         }
         judged_paths.push(path.clone());
         if grade > 0 {
@@ -142,8 +222,6 @@ fn parse_label(line: &str) -> Result<Label> {
     })
 }
 
-/// Parse JSONL labels. Blank lines are skipped; errors name the one-based line. An empty file and
-/// duplicate query strings are rejected so an accidental sample change cannot fabricate an average.
 fn parse_labels(content: &str) -> Result<Vec<Label>> {
     let mut out = Vec::new();
     let mut queries = HashSet::new();
@@ -152,14 +230,20 @@ fn parse_labels(content: &str) -> Result<Vec<Label>> {
         if line.is_empty() {
             continue;
         }
-        let label = parse_label(line).with_context(|| format!("labels line {}", i + 1))?;
+        let label = parse_label(line).map_err(|source| Error::Label {
+            line: i + 1,
+            source,
+        })?;
         if !queries.insert(label.query.clone()) {
-            bail!("labels line {}: duplicate query {:?}", i + 1, label.query);
+            return Err(Error::DuplicateQuery {
+                line: i + 1,
+                query: label.query,
+            });
         }
         out.push(label);
     }
     if out.is_empty() {
-        bail!("label file contains no queries");
+        return Err(Error::NoQueries);
     }
     Ok(out)
 }
@@ -172,29 +256,26 @@ fn validate_qrel_paths(
     for label in labels {
         for path in &label.judged_paths {
             if !files.contains_key(path) {
-                bail!(
-                    "qrel path {path:?} for query {:?} is not present in the current index",
-                    label.query
-                );
+                return Err(Error::NotIndexed {
+                    path: path.clone(),
+                    query: label.query.clone(),
+                });
             }
             if db.chunk_ids_for(path)?.is_empty() {
-                bail!(
-                    "qrel path {path:?} for query {:?} has no retrievable chunks in the current index",
-                    label.query
-                );
+                return Err(Error::NoChunks {
+                    path: path.clone(),
+                    query: label.query.clone(),
+                });
             }
         }
     }
     Ok(())
 }
 
-// --- metrics (model-free CI regression lock) ---------------------------------------------------
-//
-// The sole runner uses note-level results (one path per result). A future chunk-level caller must
-// deduplicate paths first or precision/nDCG can be overstated.
+// These expect one result a note: chunk results need deduplicating first, or precision and nDCG are
+// overstated.
 
-/// Standard precision@k: relevant notes in the first k positions divided by the requested k. An
-/// under-filled result set is therefore penalized rather than rewarded.
+// Divides by the requested k, so a short result list is penalized.
 fn precision_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: usize) -> f64 {
     debug_assert!(k > 0);
     let hits = ranked
@@ -217,7 +298,6 @@ fn recall_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: usize) -> f
     hits as f64 / relevant.len() as f64
 }
 
-/// Reciprocal rank truncated at k (RR@k): zero when the first k notes contain no relevant path.
 fn reciprocal_rank_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: usize) -> f64 {
     ranked
         .iter()
@@ -226,7 +306,6 @@ fn reciprocal_rank_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: us
         .map_or(0.0, |i| 1.0 / (i as f64 + 1.0))
 }
 
-/// DCG over rank-ordered grades: Σ (2^grade − 1) / log2(rank+1), rank one-based.
 fn dcg(grades: &[u8]) -> f64 {
     grades
         .iter()
@@ -252,20 +331,16 @@ fn ndcg_at_k(ranked: &[String], relevant: &HashMap<String, u8>, k: usize) -> f64
     }
 }
 
-// --- stable report -----------------------------------------------------------------------------
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueryReport {
     query: String,
     cohort: Option<String>,
     is_negative: bool,
-    /// `null` on a negative probe: no positive relevant set exists, so P/R/RR/nDCG are undefined.
     precision_at_k: Option<f64>,
     recall_at_k: Option<f64>,
     reciprocal_rank_at_k: Option<f64>,
     ndcg_at_k: Option<f64>,
-    /// Mode-specific diagnostic, `null` when retrieval returned no hit. Not a calibrated probability.
     top_score: Option<f64>,
     returned: usize,
     ranked: Vec<String>,
@@ -285,7 +360,6 @@ struct Aggregate {
     n_graded: usize,
     n_positive_with_top_score: usize,
     n_negative_with_top_score: usize,
-    /// Diagnostics are defined only when every query in that non-empty cohort returned a finite hit.
     mean_top_score_positive: Option<f64>,
     mean_top_score_negative: Option<f64>,
     top_score_delta: Option<f64>,
@@ -456,7 +530,7 @@ fn aggregate(reports: &[QueryReport]) -> Aggregate {
 
 fn ensure_index_unchanged(initial: &IndexSnapshot, final_snapshot: &IndexSnapshot) -> Result<()> {
     if initial != final_snapshot {
-        bail!("index changed during eval; discard the run and retry against a fixed index");
+        return Err(Error::IndexChanged);
     }
     Ok(())
 }
@@ -478,28 +552,30 @@ fn index_snapshot(db: &Db, files: &HashMap<String, (f64, String)>) -> Result<Ind
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate(
-    cfg: &Config,
-    label_content: &str,
-    k: usize,
-    mode: Mode,
-    rerank: bool,
-    rerank_context: usize,
-    exact: bool,
-    relevance: bool,
-) -> Result<EvalReport> {
+fn evaluate(cfg: &Config, label_content: &str, args: &EvalArgs) -> Result<EvalReport> {
+    let EvalArgs {
+        labels: _,
+        k,
+        mode,
+        rerank,
+        rerank_context,
+        exact,
+        relevance,
+        json: _,
+    } = *args;
     if !(1..=MAX_EVAL_K).contains(&k) {
-        bail!("--k must be between 1 and {MAX_EVAL_K}");
+        return Err(Error::KOutOfRange);
     }
-    if exact && matches!(mode, Mode::Bm25) {
-        bail!("--exact requires --mode hybrid or --mode vec");
+    if exact && !mode.reads_vectors() {
+        return Err(Error::NeedsCosine { flag: "--exact" });
     }
     if rerank_context > 0 && !rerank {
-        bail!("--rerank-context requires --rerank");
+        return Err(Error::ContextWithoutRerank);
     }
-    if relevance && matches!(mode, Mode::Bm25) {
-        bail!("--relevance requires --mode hybrid or --mode vec");
+    if relevance && !mode.reads_vectors() {
+        return Err(Error::NeedsCosine {
+            flag: "--relevance",
+        });
     }
 
     let labels = parse_labels(label_content)?;
@@ -507,31 +583,24 @@ fn evaluate(
     let files = db.existing_files()?;
     validate_qrel_paths(&labels, &files, &db)?;
 
-    let vector_backend = if matches!(mode, Mode::Bm25) {
-        "none"
-    } else {
+    let vector_backend = if mode.reads_vectors() {
         vector::backend_name_for_search(cfg, &db, exact)?
+    } else {
+        "none"
+    };
+    let (fusion_policy, fusion_candidate_pool) = match mode {
+        Mode::Hybrid => (search::FUSION_POLICY, "bm25_cosine_union"),
+        Mode::Bm25 | Mode::Vec => ("none", "single_retriever"),
     };
     let config = EvalConfig {
         k,
         mode: mode_label(mode).to_owned(),
-        fusion_policy: if matches!(mode, Mode::Hybrid) {
-            search::FUSION_POLICY
-        } else {
-            "none"
-        }
-        .to_owned(),
-        fusion_candidate_pool: if matches!(mode, Mode::Hybrid) {
-            "bm25_cosine_union"
-        } else {
-            "single_retriever"
-        }
-        .to_owned(),
+        fusion_policy: fusion_policy.to_owned(),
+        fusion_candidate_pool: fusion_candidate_pool.to_owned(),
         rerank,
-        // Keep schema 2 while making the exact input policy self-describing in its existing field.
-        // The fusion gate compares this value, so unlike contexts cannot be mistaken as comparable.
+        // Names the exact input policy, so that the gate refuses to compare unlike contexts.
         rerank_policy: if rerank {
-            crate::rerank::policy_id(rerank_context)?
+            rerank::policy_id(rerank_context)?
         } else {
             "none".to_owned()
         },
@@ -554,28 +623,24 @@ fn evaluate(
         index: initial_snapshot.clone(),
     };
 
+    let scope = Scope::none();
     let mut reports = Vec::with_capacity(labels.len());
     for label in &labels {
-        let (hits, _elided, _query_meta) = search::query(
+        // Not `search::run`: its tidy cutoff would flatter an experiment for returning fewer notes.
+        let hits = search::query(
             cfg,
-            &label.query,
-            mode,
-            k,
-            &Scope::none(),
-            false, // full bodies are not part of the report
-            rerank,
-            rerank_context,
-            None, // no frontmatter time filter
-            None, // no source filter
-            exact,
-            false, // timings
-            false, // note-level results, not chunks
-            false, // no score floor; preserve the complete requested prefix
-        )?;
+            &Query {
+                rerank,
+                rerank_context,
+                exact,
+                ..Query::new(&label.query, mode, k, &scope)
+            },
+        )?
+        .hits;
         let ranked: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
         let unique: HashSet<&str> = ranked.iter().map(String::as_str).collect();
         if unique.len() != ranked.len() {
-            bail!("internal eval error: note-level search returned duplicate paths");
+            return Err(Error::DuplicateHits);
         }
         let top_score = if relevance {
             hits.first().and_then(|hit| hit.relevance).map(f64::from)
@@ -583,16 +648,14 @@ fn evaluate(
             hits.first().map(|hit| f64::from(hit.score))
         };
         if top_score.is_some_and(|score| !score.is_finite()) {
-            bail!(
-                "search returned a non-finite top score for query {:?}",
-                label.query
-            );
+            return Err(Error::NonFiniteScore {
+                query: label.query.clone(),
+            });
         }
         reports.push(score_query(label, ranked, top_score, k));
     }
 
-    // There is intentionally no daemon, but another shell could run `vagus index` during a long
-    // model-backed eval. Re-fingerprint after all queries and refuse a mixed-generation report.
+    // Another shell may have run `vagus index` during a long evaluation.
     let final_db = Db::open(&cfg.db_path())?;
     let final_files = final_db.existing_files()?;
     let final_snapshot = index_snapshot(&final_db, &final_files)?;
@@ -608,33 +671,11 @@ fn evaluate(
     })
 }
 
-/// Score the current index and print either the stable JSON report or a human table. This command
-/// never refreshes the index; run `vagus index` explicitly before taking a baseline.
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    cfg: &Config,
-    labels: &Path,
-    k: usize,
-    mode: Mode,
-    rerank: bool,
-    rerank_context: usize,
-    exact: bool,
-    relevance: bool,
-    json: bool,
-) -> Result<()> {
-    let content = std::fs::read_to_string(labels)
-        .with_context(|| format!("reading label file {}", labels.display()))?;
-    let report = evaluate(
-        cfg,
-        &content,
-        k,
-        mode,
-        rerank,
-        rerank_context,
-        exact,
-        relevance,
-    )?;
-    if json {
+pub fn run(cfg: &Config, args: &EvalArgs) -> Result<()> {
+    let labels = &args.labels;
+    let content = std::fs::read_to_string(labels).map_err(at("reading label file", labels))?;
+    let report = evaluate(cfg, &content, args)?;
+    if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_table(&report, labels);
@@ -642,15 +683,14 @@ pub fn run(
     Ok(())
 }
 
-/// Compare two schema-compatible `vagus eval --json` reports under ADR 0025's fixed promotion gate.
 pub fn run_gate(baseline: &Path, candidate: &Path, json: bool) -> Result<()> {
-    gate::run(baseline, candidate, json)
+    Ok(gate::run(baseline, candidate, json)?)
 }
 
-pub(crate) fn parse_positive_k(raw: &str) -> std::result::Result<usize, String> {
-    let k: usize = raw.parse().map_err(|_| "k must be an integer".to_owned())?;
+pub(crate) fn parse_positive_k(raw: &str) -> std::result::Result<usize, KError> {
+    let k: usize = raw.parse().map_err(KError::NotInteger)?;
     if !(1..=MAX_EVAL_K).contains(&k) {
-        Err(format!("k must be between 1 and {MAX_EVAL_K}"))
+        Err(KError::OutOfRange)
     } else {
         Ok(k)
     }

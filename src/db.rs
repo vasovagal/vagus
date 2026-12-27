@@ -1,19 +1,54 @@
-//! SQLite metadata + vector store (rusqlite, bundled SQLite).
-//!
-//! Holds `files` (for the mtime+sha256 incremental diff), `chunks` (text + heading + the embedding
-//! as a BLOB), and `meta` (pinned embed model/dims + schema/index versions — guardrail G4).
-//! This DB lives OUTSIDE iCloud (guardrail G1) and is a rebuildable cache (G2) — except `ticks`,
-//! `tick_runs`, and `tick_events`, which are local user data (usage + explicit presentation
-//! provenance, ADR 0021/G25) and survive reindex.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::num::TryFromIntError;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use thiserror::Error;
 
 use crate::chunk::Chunk;
-use crate::provenance::{HitRankProvenance, SearchRunProvenance};
+use crate::path_error::{PathError, at};
+use crate::provenance::{self, HitRankProvenance, SearchRunProvenance};
+use crate::util::ensure;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("opening {}", path.display())]
+    Open {
+        path: PathBuf,
+        source: rusqlite::Error,
+    },
+    #[error("applying schema")]
+    Schema(#[source] rusqlite::Error),
+    #[error("migrating schema")]
+    Migrate(#[source] rusqlite::Error),
+    #[error("tick batch must not be empty")]
+    EmptyBatch,
+    #[error("a provenance run is required exactly when event rows are present")]
+    RunWithoutEvents,
+    #[error("stored query requires a provenance run")]
+    QueryWithoutRun,
+    #[error("duplicate {channel} rank in tick batch")]
+    DuplicateRank { channel: &'static str },
+    #[error("tick path must not be empty")]
+    EmptyPath,
+    #[error("duplicate path in tick batch: {0}")]
+    DuplicatePath(String),
+    #[error("rank exceeds SQLite INTEGER")]
+    RankTooLarge(#[source] TryFromIntError),
+    #[error("rank report limit exceeds SQLite INTEGER")]
+    LimitTooLarge(#[source] TryFromIntError),
+    #[error(transparent)]
+    Provenance(#[from] provenance::Invalid),
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode=WAL;
@@ -21,54 +56,42 @@ PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 
 CREATE TABLE IF NOT EXISTS files(
-  path       TEXT PRIMARY KEY,   -- vault-relative, e.g. "00-Inbox/idea.md"
-  mtime      REAL NOT NULL,      -- seconds since epoch
+  path       TEXT PRIMARY KEY,
+  mtime      REAL NOT NULL,
   sha256     TEXT NOT NULL,
-  indexed_at INTEGER NOT NULL,   -- unix secs
-  pending    INTEGER NOT NULL DEFAULT 0  -- 1 until a checkpoint commit makes its tantivy docs durable. ADR 0029
+  indexed_at INTEGER NOT NULL,
+  pending    INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS chunks(
-  id           TEXT PRIMARY KEY,                                 -- sha256(path + '#' + ord)
+  id           TEXT PRIMARY KEY,
   path         TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
   ord          INTEGER NOT NULL,
-  kind         INTEGER NOT NULL,                                -- 0=note content, 1=searchable producer metadata. ADR 0028
+  kind         INTEGER NOT NULL,
   heading_path TEXT NOT NULL,
   body         TEXT NOT NULL,
-  embedding    BLOB,                                             -- f32 LE, len = dims*4; NULL until embedded
-  created_at   INTEGER,                                          -- unix secs; note-level (frontmatter `created`, else file mtime). G3 fallback. ADR 0017
-  source       TEXT                                              -- note-level (frontmatter `source`); NULL when absent. ADR 0017
+  embedding    BLOB,
+  created_at   INTEGER,
+  source       TEXT
 );
 CREATE INDEX IF NOT EXISTS chunks_path ON chunks(path);
 
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 
--- `--smart` query-expansion cache (ADR 0016). The local rewriter is deterministic (fixed seed), so
--- its typed lex/vec/hyde output is a pure function of the query + model identity + decoding params.
--- The `key` already folds all of those in (see `rewrite::expansion_cache_key`), so a model/param swap
--- yields a fresh key and stale rows are simply never read. Derived cache, fully rebuildable (G2);
--- independent of vault content (only the LLM step is cached, retrieval always runs live).
 CREATE TABLE IF NOT EXISTS expansion_cache(
-  key        TEXT PRIMARY KEY,   -- sha256(query + model/tokenizer ids + sampling params + token cap)
-  value      TEXT NOT NULL,      -- JSON-serialized Vec<rewrite::Variant>
-  created_at INTEGER NOT NULL    -- unix secs
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  created_at INTEGER NOT NULL
 );
 
--- Usage ticks (ADR 0021/G25): LOCAL USER DATA, not a derived cache. Never wiped by clear_all();
--- deliberately NO foreign
--- key to files(path): foreign_keys=ON + ON DELETE CASCADE would wipe ticks on every reindex
--- (clear_all deletes all files rows) and on delete_file().
+-- User data: a foreign key to files(path) would cascade every reindex into it.
 CREATE TABLE IF NOT EXISTS ticks(
-  path       TEXT PRIMARY KEY,   -- vault-relative, same key space as files.path
+  path       TEXT PRIMARY KEY,
   count      INTEGER NOT NULL,
-  first_used INTEGER NOT NULL,   -- unix secs
-  last_used  INTEGER NOT NULL    -- unix secs
+  first_used INTEGER NOT NULL,
+  last_used  INTEGER NOT NULL
 );
 
--- Explicit tier-2 presentation provenance (ADR 0021/G25). These two tables are LOCAL USER DATA,
--- retained with `ticks` across every derived-cache wipe. `provenance_json` is the complete versioned
--- run/config/index identity; the two indexed identities keep truthful fixed-pipeline/corpus grouping
--- cheap. Query content is NULL unless the user explicitly opts into `tick --store-query`.
 CREATE TABLE IF NOT EXISTS tick_runs(
   id              INTEGER PRIMARY KEY,
   pipeline_id     TEXT NOT NULL,
@@ -79,9 +102,6 @@ CREATE TABLE IF NOT EXISTS tick_runs(
 );
 CREATE INDEX IF NOT EXISTS tick_runs_pipeline_corpus ON tick_runs(pipeline_id, corpus_sha256);
 
--- One row per note the tier-2 judge actually presented. Paths deliberately have no FK to `files`:
--- reindex/delete must not erase local user data. `rerank_rank` is present iff that candidate was
--- really inside the scored prefix; an unscored tail hit can never masquerade as a reranker rescue.
 CREATE TABLE IF NOT EXISTS tick_events(
   run_id          INTEGER NOT NULL REFERENCES tick_runs(id),
   path            TEXT NOT NULL,
@@ -101,16 +121,12 @@ pub struct Db {
     pub conn: Connection,
 }
 
-/// One atomic counter update, optionally linked to the shared provenance run for this invocation.
 #[derive(Debug, Clone)]
 pub struct TickWrite {
     pub path: String,
     pub provenance: Option<HitRankProvenance>,
 }
 
-/// One fixed-pipeline/fixed-corpus aggregate row for `vagus ticks`. A note with only counter ticks has
-/// one row with no pipeline/corpus and null medians. `ticks` is the note's all-time counter and can be
-/// greater than this row's event count.
 #[derive(Debug, Clone)]
 pub struct RankReportRow {
     pub path: String,
@@ -127,6 +143,32 @@ pub struct RankReportRow {
     pub unscored_tail: i64,
     pub last_event: Option<i64>,
     pub missing: bool,
+}
+
+#[derive(Serialize)]
+pub struct FameRow {
+    pub path: String,
+    pub ticks: i64,
+    pub first_used: i64,
+    pub last_used: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+}
+
+pub struct StoredChunk {
+    pub chunk: Chunk,
+    pub embedding: Option<Vec<f32>>,
+}
+
+pub struct ChunkText {
+    pub path: String,
+    pub heading: String,
+    pub body: String,
+}
+
+pub struct WindowChunk {
+    pub id: String,
+    pub body: String,
 }
 
 #[derive(Default)]
@@ -154,7 +196,6 @@ fn median(values: &mut [i64]) -> Option<f64> {
     })
 }
 
-/// Decode an f32 little-endian embedding BLOB (a trailing partial chunk is ignored).
 fn f32_blob(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
@@ -164,7 +205,6 @@ fn f32_blob(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Map `id, ord, kind, heading_path, body` (the first five columns) back to a [`Chunk`].
 fn chunk_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Chunk> {
     Ok(Chunk {
         id: r.get(0)?,
@@ -178,20 +218,20 @@ fn chunk_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Chunk> {
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(at("creating", &parent))?;
         }
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.execute_batch(SCHEMA).context("applying schema")?;
-        Self::migrate(&conn).context("migrating schema")?;
+        let conn = Connection::open(path).map_err(|source| Error::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        conn.execute_batch(SCHEMA).map_err(Error::Schema)?;
+        Self::migrate(&conn).map_err(Error::Migrate)?;
         Ok(Self { conn })
     }
 
-    /// Idempotent additive migrations for DBs created before a column existed. The CHUNK_VERSION bump
-    /// clears *rows* (G4 auto-reindex) but never alters the table shape, so a pre-existing `chunks`
-    /// table needs its new columns added here. `CREATE TABLE IF NOT EXISTS` covers fresh DBs.
-    /// (ADR 0017: `created_at` + `source` filters; ADR 0028: kind-separated producer metadata.)
-    fn migrate(conn: &Connection) -> Result<()> {
+    // `CREATE TABLE IF NOT EXISTS` never alters an existing table, so every new column is added
+    // here too.
+    fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         let have: std::collections::HashSet<String> = conn
             .prepare("PRAGMA table_info(chunks)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -205,8 +245,6 @@ impl Db {
         if !have.contains("kind") {
             conn.execute_batch("ALTER TABLE chunks ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;")?;
         }
-        // `vec_key` (ADR 0019): the u64 usearch key for each chunk, derived from its id, with an index
-        // for the reverse `key -> id` lookup at search time. Additive — no CHUNK_VERSION bump / re-embed.
         if !have.contains("vec_key") {
             conn.execute_batch(
                 "ALTER TABLE chunks ADD COLUMN vec_key INTEGER;
@@ -214,8 +252,8 @@ impl Db {
             )?;
         }
         Self::backfill_vec_keys(conn)?;
-        // `files.pending` (ADR 0029): pre-existing rows were written by single-commit runs and default
-        // to current; the BM25 census repairs any of them that a killed run stranded.
+        // Rows from before `pending` default to current; the BM25 census repairs any that a killed
+        // run stranded.
         let file_columns: HashSet<String> = conn
             .prepare("PRAGMA table_info(files)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -226,10 +264,8 @@ impl Db {
         Ok(())
     }
 
-    /// One-time backfill of `vec_key` for rows that predate the column (G2-derived, no re-embed). New
-    /// chunks get their key at insert time in `replace_chunks`, so after the first pass this is a fast
-    /// indexed no-op. Guarded by a `LIMIT 1` probe so a normal open never scans the whole table.
-    fn backfill_vec_keys(conn: &Connection) -> Result<()> {
+    // The `LIMIT 1` probe keeps an ordinary open from scanning the whole table.
+    fn backfill_vec_keys(conn: &Connection) -> rusqlite::Result<()> {
         let pending: bool = conn
             .query_row(
                 "SELECT 1 FROM chunks WHERE vec_key IS NULL LIMIT 1",
@@ -257,15 +293,13 @@ impl Db {
         Ok(())
     }
 
-    // --- meta ---------------------------------------------------------------
-
     pub fn meta_get(&self, k: &str) -> Result<Option<String>> {
         let v = self
             .conn
             .query_row("SELECT v FROM meta WHERE k=?1", params![k], |r| {
                 r.get::<_, String>(0)
             })
-            .ok();
+            .optional()?;
         Ok(v)
     }
 
@@ -283,11 +317,6 @@ impl Db {
         Ok(())
     }
 
-    // --- expansion cache (`--smart`, ADR 0016) ------------------------------
-    // Only the generate-gated smart path uses these, so gate them too (lean-build warning-free). The
-    // `expansion_cache` table itself is created unconditionally so the DB schema is feature-invariant.
-
-    /// Cached query-expansion payload for `key`, if present (the JSON blob; the caller deserializes).
     #[cfg(feature = "generate")]
     pub fn expansion_cache_get(&self, key: &str) -> Result<Option<String>> {
         let v = self
@@ -301,7 +330,6 @@ impl Db {
         Ok(v)
     }
 
-    /// Store (or refresh) the expansion payload for `key`.
     #[cfg(feature = "generate")]
     pub fn expansion_cache_put(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
@@ -312,9 +340,6 @@ impl Db {
         Ok(())
     }
 
-    // --- files --------------------------------------------------------------
-
-    /// path -> (mtime, sha256) for every indexed file.
     pub fn existing_files(&self) -> Result<HashMap<String, (f64, String)>> {
         let mut stmt = self.conn.prepare("SELECT path, mtime, sha256 FROM files")?;
         let rows = stmt.query_map([], |r| {
@@ -341,9 +366,7 @@ impl Db {
         Ok(())
     }
 
-    /// Upsert a file row that is not yet durable in every store: its chunks and embeddings may land
-    /// in SQLite, but tantivy has not committed its docs. Until [`Self::finalize_pending_files`] runs,
-    /// the next index run redoes it instead of trusting the mtime/hash (ADR 0029).
+    // Pending until the tantivy commit makes its docs durable, so that a killed run redoes it.
     pub fn upsert_file_pending(
         &self,
         path: &str,
@@ -359,9 +382,8 @@ impl Db {
         Ok(())
     }
 
-    /// Bless the rows a checkpoint just committed. Call only after the tantivy commit that made their
-    /// docs durable, and only with this batch's paths: rows another, killed run left pending stay
-    /// pending until this run actually redoes them.
+    // Call only after that tantivy commit and with only its paths: rows another run left pending
+    // aren't durable.
     pub fn finalize_pending_files(&self, paths: &[String]) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
@@ -377,8 +399,7 @@ impl Db {
         Ok(())
     }
 
-    /// Delete a file and (via cascade) its chunks. Returns the chunk ids removed, so the caller can
-    /// also drop them from the tantivy index (guardrail G5).
+    // Returns the removed chunk ids, which must leave tantivy and the vector index too.
     pub fn delete_file(&self, path: &str) -> Result<Vec<String>> {
         let ids = self.chunk_ids_for(path)?;
         self.conn
@@ -386,30 +407,24 @@ impl Db {
         Ok(ids)
     }
 
-    // --- chunks -------------------------------------------------------------
-
-    /// (path, heading_path, body) for a chunk id, if present.
-    pub fn chunk_row(&self, id: &str) -> Result<Option<(String, String, String)>> {
+    pub fn chunk_row(&self, id: &str) -> Result<Option<ChunkText>> {
         let row = self
             .conn
             .query_row(
                 "SELECT path, heading_path, body FROM chunks WHERE id=?1",
                 params![id],
                 |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
+                    Ok(ChunkText {
+                        path: r.get(0)?,
+                        heading: r.get(1)?,
+                        body: r.get(2)?,
+                    })
                 },
             )
             .optional()?;
         Ok(row)
     }
 
-    /// Note-level filter fields (`created_at`, `source`) for a chunk id, if present. Read separately
-    /// from `chunk_row` so the hot display join (path/heading/body) stays unchanged; the `--since` /
-    /// `--source` post-rank filter (ADR 0017) only needs these for the candidate survivors.
     pub fn chunk_filter_fields(&self, id: &str) -> Result<Option<(Option<i64>, Option<String>)>> {
         let row = self
             .conn
@@ -422,30 +437,27 @@ impl Db {
         Ok(row)
     }
 
-    /// The matched chunk and up to `radius` ordinal neighbors on each side, in note order. This is a
-    /// read-only rerank-input lookup (ADR 0015): retrieval chunks and every indexed store stay intact.
     pub fn chunk_window(
         &self,
         path: &str,
         center_id: &str,
         radius: usize,
-    ) -> Result<Vec<(usize, String, String)>> {
+    ) -> Result<Vec<WindowChunk>> {
         let mut stmt = self.conn.prepare(
             "WITH center(ord,kind) AS (
                  SELECT ord,kind FROM chunks WHERE path=?1 AND id=?2
              )
-             SELECT c.ord, c.id, c.body
+             SELECT c.id, c.body
              FROM chunks c, center
              WHERE c.path=?1 AND c.kind=center.kind
                AND c.ord BETWEEN center.ord - ?3 AND center.ord + ?3
              ORDER BY c.ord",
         )?;
         let rows = stmt.query_map(params![path, center_id, radius as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as usize,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
+            Ok(WindowChunk {
+                id: r.get(0)?,
+                body: r.get(1)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -456,10 +468,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Files an index run must redo even though their mtime/hash look current: rows still `pending`
-    /// from a batch whose checkpoint commit never happened (ADR 0029), and files whose prior
-    /// replacement was interrupted with chunk embeddings still NULL (ADR 0022). Loaded once per index
-    /// run so the mtime hot path remains one hash lookup per file, not N SQL queries.
     pub fn files_needing_repair(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT path FROM files WHERE pending=1
@@ -469,8 +477,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// A file's stored chunks in note order: exactly the text its tantivy docs were built from, so
-    /// BM25 can be restored without re-reading or re-embedding the note (ADR 0029).
     pub fn chunks_for(&self, path: &str) -> Result<Vec<Chunk>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ord, kind, heading_path, body FROM chunks WHERE path=?1 ORDER BY ord",
@@ -479,25 +485,21 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// A file's stored chunks with their embeddings (`None` while NULL), in note order. The reuse
-    /// check compares these against a fresh chunking before trusting the vectors (ADR 0029).
-    #[allow(clippy::type_complexity)]
-    pub fn chunk_rows_with_embeddings(&self, path: &str) -> Result<Vec<(Chunk, Option<Vec<f32>>)>> {
+    pub fn chunk_rows_with_embeddings(&self, path: &str) -> Result<Vec<StoredChunk>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ord, kind, heading_path, body, embedding FROM chunks WHERE path=?1 ORDER BY ord",
         )?;
         let rows = stmt.query_map(params![path], |r| {
-            Ok((
-                chunk_from_row(r)?,
-                r.get::<_, Option<Vec<u8>>>(5)?
+            Ok(StoredChunk {
+                chunk: chunk_from_row(r)?,
+                embedding: r
+                    .get::<_, Option<Vec<u8>>>(5)?
                     .map(|bytes| f32_blob(&bytes)),
-            ))
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Rewrite the note-level filter columns (ADR 0017) on every chunk of `path`, for a redo that keeps
-    /// the stored chunks while the note's `created`/`source` frontmatter or mtime fallback may have moved.
     pub fn set_note_filters(
         &self,
         path: &str,
@@ -511,7 +513,6 @@ impl Db {
         Ok(())
     }
 
-    /// path -> stored chunk count, for the BM25 census against tantivy's per-path doc counts.
     pub fn chunk_counts_by_path(&self) -> Result<HashMap<String, u64>> {
         let mut stmt = self
             .conn
@@ -522,11 +523,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Replace all chunks for a file (delete-then-insert). Embeddings are left NULL here; the embed
-    /// step fills them. `created_at` (unix secs) and `source` are **note-level** values (parsed from
-    /// frontmatter, with a mtime fallback for `created_at` — G3/ADR 0017) attached to every chunk;
-    /// `kind` keeps note content and producer-metadata rerank neighborhoods separate (ADR 0028).
-    /// Returns the prior chunk ids (for tantivy cleanup, guardrail G5).
     pub fn replace_chunks(
         &self,
         path: &str,
@@ -543,8 +539,7 @@ impl Db {
                  VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?8,?9)",
             )?;
             for c in chunks {
-                // `vec_key` is the usearch key derived from the id (ADR 0019); stored as i64 (SQLite has
-                // no u64) and reinterpreted on read. Set at insert so it never needs backfilling later.
+                // SQLite has no u64, so the key is stored as its i64 bits.
                 stmt.execute(params![
                     c.id,
                     path,
@@ -562,7 +557,6 @@ impl Db {
         Ok(old)
     }
 
-    /// All embedded chunks as (chunk_id, vector). Loaded into RAM for brute-force cosine.
     pub fn all_embeddings(&self) -> Result<Vec<(String, Vec<f32>)>> {
         let mut stmt = self
             .conn
@@ -578,9 +572,6 @@ impl Db {
         Ok(out)
     }
 
-    /// Reverse `vec_key -> chunk id` map for a set of usearch keys (ADR 0019). usearch returns u64
-    /// keys; the search path resolves them back to chunk ids through the indexed `vec_key` column.
-    /// `keys` is small (top-k candidates), so a single `IN (...)` query is fine.
     pub fn chunk_ids_for_keys(&self, keys: &[u64]) -> Result<HashMap<u64, String>> {
         let mut map = HashMap::new();
         if keys.is_empty() {
@@ -611,20 +602,14 @@ impl Db {
         Ok(())
     }
 
-    /// Wipe derived rows (for `reindex`). Keeps `meta`/`expansion_cache` plus the non-rebuildable
-    /// local user-data tables `ticks`/`tick_runs`/`tick_events` (ADR 0021/G25). Never add those
-    /// three user tables to this batch.
+    // `ticks`, `tick_runs` and `tick_events` are user data that nothing can rebuild: never clear
+    // them here.
     pub fn clear_all(&self) -> Result<()> {
         self.conn
             .execute_batch("DELETE FROM chunks; DELETE FROM files;")?;
         Ok(())
     }
 
-    // --- ticks (ADR 0021/G25: local user data, NOT a derived cache) ----------
-
-    /// Record one usage tick for `path` (vault-relative); returns the new total. Unconditional —
-    /// never gated on a `files` row: the files table is a cache (transiently empty mid-reindex)
-    /// and rejecting user data against a stale cache would lose it.
     #[cfg(test)]
     pub fn tick(&self, path: &str) -> Result<i64> {
         let now = crate::util::now_unix();
@@ -638,27 +623,21 @@ impl Db {
         Ok(count)
     }
 
-    /// Atomically increment every selected note and append the provenance events from the same
-    /// presentation. Any run/event insertion failure rolls back every counter increment (G25).
+    // Not gated on a `files` row: that table is a cache, empty mid-reindex, and a refused tick is
+    // lost user data.
     pub fn record_ticks_atomic(
         &mut self,
         records: &[TickWrite],
         run: Option<&SearchRunProvenance>,
         query: Option<&str>,
     ) -> Result<Vec<i64>> {
-        ensure!(!records.is_empty(), "tick batch must not be empty");
+        ensure(!records.is_empty(), Error::EmptyBatch)?;
         let event_count = records
             .iter()
             .filter(|record| record.provenance.is_some())
             .count();
-        ensure!(
-            run.is_some() == (event_count > 0),
-            "a provenance run is required exactly when event rows are present"
-        );
-        ensure!(
-            query.is_none() || run.is_some(),
-            "stored query requires a provenance run"
-        );
+        ensure(run.is_some() == (event_count > 0), Error::RunWithoutEvents)?;
+        ensure(query.is_none() || run.is_some(), Error::QueryWithoutRun)?;
         let mut paths = HashSet::new();
         let mut fusion_ranks = HashSet::new();
         let mut bm25_ranks = HashSet::new();
@@ -670,34 +649,32 @@ impl Db {
             for record in records {
                 if let Some(provenance) = &record.provenance {
                     provenance.validate_for_path(run, &record.path)?;
-                    ensure!(
+                    ensure(
                         fusion_ranks.insert(provenance.fusion_rank),
-                        "duplicate fusion rank in tick batch"
-                    );
-                    for (name, rank, ranks) in [
+                        Error::DuplicateRank { channel: "fusion" },
+                    )?;
+                    for (channel, rank, ranks) in [
                         ("BM25", provenance.bm25_rank, &mut bm25_ranks),
                         ("cosine", provenance.cosine_rank, &mut cosine_ranks),
                         ("rerank", provenance.rerank_rank, &mut rerank_ranks),
                     ] {
-                        ensure!(
+                        ensure(
                             rank.is_none_or(|rank| ranks.insert(rank)),
-                            "duplicate {name} rank in tick batch"
-                        );
+                            Error::DuplicateRank { channel },
+                        )?;
                     }
-                    ensure!(
+                    ensure(
                         final_ranks.insert(provenance.final_rank),
-                        "duplicate final rank in tick batch"
-                    );
+                        Error::DuplicateRank { channel: "final" },
+                    )?;
                 }
             }
         }
         for record in records {
-            ensure!(!record.path.is_empty(), "tick path must not be empty");
-            ensure!(
-                paths.insert(record.path.as_str()),
-                "duplicate path in tick batch: {}",
-                record.path
-            );
+            ensure(!record.path.is_empty(), Error::EmptyPath)?;
+            if !paths.insert(record.path.as_str()) {
+                return Err(Error::DuplicatePath(record.path.clone()));
+            }
         }
 
         let provenance_json = run.map(serde_json::to_string).transpose()?;
@@ -725,9 +702,9 @@ impl Db {
             )?;
             counts.push(count);
             if let Some(provenance) = &record.provenance {
-                let run_id = run_id.expect("validated provenance run");
+                let run_id = run_id.ok_or(Error::RunWithoutEvents)?;
                 let rank = |value: usize| -> Result<i64> {
-                    i64::try_from(value).context("rank exceeds SQLite INTEGER")
+                    i64::try_from(value).map_err(Error::RankTooLarge)
                 };
                 tx.execute(
                     "INSERT INTO tick_events(
@@ -751,8 +728,6 @@ impl Db {
         Ok(counts)
     }
 
-    /// Re-key all local usage data from `old` to `new` (`vagus file` moves). Counter conflicts merge;
-    /// append-only event rows simply repoint. The operation is one transaction so paths cannot split.
     pub fn tick_rename(&mut self, old: &str, new: &str) -> Result<()> {
         if old == new {
             return Ok(());
@@ -776,13 +751,10 @@ impl Db {
         Ok(())
     }
 
-    /// Rank diagnostics grouped by note + exact pipeline + exact corpus. Never average unlike model,
-    /// cap/context, binary, or corpus generations into one median. The note limit follows `fame` and
-    /// counts distinct counter rows; a note may emit several grouped rows.
+    // Never average unlike models, caps or corpus generations into one median.
     pub fn rank_report(&self, limit: usize, include_missing: bool) -> Result<Vec<RankReportRow>> {
-        let limit = i64::try_from(limit).context("rank report limit exceeds SQLite INTEGER")?;
-        // Hold one read transaction so a concurrent atomic tick cannot split counters/events across
-        // different snapshots in the report.
+        let limit = i64::try_from(limit).map_err(Error::LimitTooLarge)?;
+        // One read transaction, so that a concurrent tick can't split counters from events.
         let tx = self.conn.unchecked_transaction()?;
         let base_sql = format!(
             "SELECT t.path, t.count, (f.path IS NULL)
@@ -894,14 +866,7 @@ impl Db {
         Ok(out)
     }
 
-    /// Most-ticked notes as (path, count, first_used, last_used, missing). `missing` = no `files`
-    /// row (deleted or renamed outside vagus); such orphans are hidden unless `include_missing`.
-    #[allow(clippy::type_complexity)]
-    pub fn fame(
-        &self,
-        limit: usize,
-        include_missing: bool,
-    ) -> Result<Vec<(String, i64, i64, i64, bool)>> {
+    pub fn fame(&self, limit: usize, include_missing: bool) -> Result<Vec<FameRow>> {
         let sql = format!(
             "SELECT t.path, t.count, t.first_used, t.last_used, (f.path IS NULL)
              FROM ticks t LEFT JOIN files f ON f.path = t.path
@@ -915,28 +880,29 @@ impl Db {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok(FameRow {
+                path: r.get(0)?,
+                ticks: r.get(1)?,
+                first_used: r.get(2)?,
+                last_used: r.get(3)?,
+                missing: r.get(4)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Ticked paths with no `files` row (notes moved/deleted outside vagus).
     pub fn orphan_tick_count(&self) -> Result<i64> {
         self.count(
             "SELECT COUNT(*) FROM ticks t LEFT JOIN files f ON f.path=t.path WHERE f.path IS NULL",
         )
     }
 
-    /// Presentation events whose path no longer has an indexed note. Informational only; user data is
-    /// never auto-deleted (same external-move limitation as counter orphans).
     pub fn orphan_tick_event_count(&self) -> Result<i64> {
         self.count(
             "SELECT COUNT(*) FROM tick_events e LEFT JOIN files f ON f.path=e.path
              WHERE f.path IS NULL",
         )
     }
-
-    // --- counts -------------------------------------------------------------
 
     pub fn count(&self, sql: &str) -> Result<i64> {
         Ok(self.conn.query_row(sql, [], |r| r.get::<_, i64>(0))?)
@@ -1010,33 +976,21 @@ mod tests {
         }
         db.replace_chunks(path, &chunks, None, None).unwrap();
 
+        let bodies = |window: &[WindowChunk]| -> Vec<String> {
+            window.iter().map(|chunk| chunk.body.clone()).collect()
+        };
         let rows = db.chunk_window(path, &chunks[3].id, 2).unwrap();
         assert_eq!(
-            rows.iter().map(|(ord, _, _)| *ord).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5]
+            bodies(&rows),
+            ["body 1", "body 2", "body 3", "body 4", "body 5"]
         );
-        assert_eq!(rows[2].1, chunks[3].id);
-        assert_eq!(rows[2].2, "body 3");
+        assert_eq!(rows[2].id, chunks[3].id);
         let edge = db.chunk_window(path, &chunks[0].id, 2).unwrap();
-        assert_eq!(
-            edge.iter().map(|(ord, _, _)| *ord).collect::<Vec<_>>(),
-            [0, 1, 2]
-        );
-        // The adjacent producer metadata cannot displace content context, and metadata gets only
-        // metadata neighbors when it is itself the matched center (ADR 0028).
+        assert_eq!(bodies(&edge), ["body 0", "body 1", "body 2"]);
         let content_edge = db.chunk_window(path, &chunks[5].id, 2).unwrap();
-        assert_eq!(
-            content_edge
-                .iter()
-                .map(|(ord, _, _)| *ord)
-                .collect::<Vec<_>>(),
-            [3, 4, 5]
-        );
+        assert_eq!(bodies(&content_edge), ["body 3", "body 4", "body 5"]);
         let metadata = db.chunk_window(path, &chunks[6].id, 2).unwrap();
-        assert_eq!(
-            metadata.iter().map(|(ord, _, _)| *ord).collect::<Vec<_>>(),
-            [6, 7]
-        );
+        assert_eq!(bodies(&metadata), ["metadata 6", "metadata 7"]);
         assert!(db.chunk_window(path, "missing", 2).unwrap().is_empty());
     }
 
@@ -1068,7 +1022,6 @@ mod tests {
 
     #[test]
     fn ticks_survive_clear_all() {
-        // THE core regression guard: reindex (clear_all) must never destroy user data.
         let (_d, db) = temp_db("tick-clear");
         db.upsert_file("20-Areas/foo.md", 1.0, "sha", 1).unwrap();
         db.replace_chunks(
@@ -1087,13 +1040,12 @@ mod tests {
         assert_eq!(db.count("SELECT count(*) FROM chunks").unwrap(), 0);
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, "20-Areas/foo.md");
-        assert_eq!(rows[0].1, 2, "tick count intact after clear_all");
+        assert_eq!(rows[0].path, "20-Areas/foo.md");
+        assert_eq!(rows[0].ticks, 2, "tick count intact after clear_all");
     }
 
     #[test]
     fn ticks_survive_delete_file() {
-        // Guards against anyone adding an FK onto files(path) later.
         let (_d, db) = temp_db("tick-del");
         db.upsert_file("20-Areas/foo.md", 1.0, "sha", 1).unwrap();
         db.tick("20-Areas/foo.md").unwrap();
@@ -1109,7 +1061,6 @@ mod tests {
             db.tick("00-Inbox/a.md").unwrap();
         }
         db.tick("30-Resources/a.md").unwrap();
-        // Force distinct timestamps so MIN/MAX are observable.
         db.conn
             .execute_batch(
                 "UPDATE ticks SET first_used=100, last_used=200 WHERE path='00-Inbox/a.md';
@@ -1121,24 +1072,21 @@ mod tests {
 
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1, "old row gone");
-        let (path, count, first, last, _) = rows[0].clone();
-        assert_eq!(path, "30-Resources/a.md");
-        assert_eq!(count, 4);
-        assert_eq!(first, 100, "merged first_used = MIN");
-        assert_eq!(last, 200, "merged last_used = MAX");
+        let merged = &rows[0];
+        assert_eq!(merged.path, "30-Resources/a.md");
+        assert_eq!(merged.ticks, 4);
+        assert_eq!(merged.first_used, 100, "merged first_used = MIN");
+        assert_eq!(merged.last_used, 200, "merged last_used = MAX");
 
-        // Renaming an unticked path is a no-op that leaves the destination untouched.
         db.tick_rename("00-Inbox/unticked.md", "30-Resources/a.md")
             .unwrap();
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, 4);
+        assert_eq!(rows[0].ticks, 4);
     }
 
     #[test]
     fn tick_rename_same_path_keeps_ticks() {
-        // `vagus file <note> --to <its current folder>` re-keys old==new; without the guard the
-        // upsert conflicts with the source row and the DELETE erases it.
         let (_d, mut db) = temp_db("tick-rename-same");
         for _ in 0..3 {
             db.tick("20-Areas/a.md").unwrap();
@@ -1147,8 +1095,8 @@ mod tests {
 
         let rows = db.fame(10, true).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, "20-Areas/a.md");
-        assert_eq!(rows[0].1, 3, "count neither doubled nor deleted");
+        assert_eq!(rows[0].path, "20-Areas/a.md");
+        assert_eq!(rows[0].ticks, 3, "count neither doubled nor deleted");
     }
 
     #[test]
@@ -1162,7 +1110,7 @@ mod tests {
         for _ in 0..2 {
             db.tick("b.md").unwrap();
         }
-        db.tick("gone.md").unwrap(); // no files row: an orphan
+        db.tick("gone.md").unwrap();
         db.conn
             .execute_batch(
                 "UPDATE ticks SET last_used=10 WHERE path='a.md';
@@ -1173,18 +1121,17 @@ mod tests {
 
         let visible = db.fame(10, false).unwrap();
         assert!(
-            visible.iter().all(|r| r.0 != "gone.md"),
+            visible.iter().all(|r| r.path != "gone.md"),
             "orphan hidden by default"
         );
 
         let all = db.fame(10, true).unwrap();
-        // count DESC, then last_used DESC: b (3,30), gone (3,20), a (3,10).
         assert_eq!(
-            all.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            all.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
             ["b.md", "gone.md", "a.md"]
         );
-        let gone = all.iter().find(|r| r.0 == "gone.md").unwrap();
-        assert!(gone.4, "orphan carries missing=true");
-        assert!(!all.iter().find(|r| r.0 == "a.md").unwrap().4);
+        let gone = all.iter().find(|r| r.path == "gone.md").unwrap();
+        assert!(gone.missing, "orphan carries missing=true");
+        assert!(!all.iter().find(|r| r.path == "a.md").unwrap().missing);
     }
 }

@@ -1,19 +1,77 @@
-//! `vagus init` — explicit, fail-closed PARA vault setup.
-//!
-//! `--icloud` creates/uses the fixed iCloud Drive `Brain` directory and places a friendly symlink at
-//! the configured vault path. Every source/target identity and occupancy check happens before mutation.
-//! Existing notes are never moved or deleted: an occupied local vault receives conflict-safe manual
-//! migration guidance, while only an exactly recognized empty PARA skeleton may be removed (G1/G3/G15).
-
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use thiserror::Error;
 
 use crate::config::Config;
+use crate::path_error::{PathError, at};
+use crate::path_safety;
 
-/// The fixed PARA layout (guardrail G15).
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("cannot resolve home directory")]
+    NoHome,
+    #[error(
+        "iCloud Drive not found at {} — enable iCloud Drive in System Settings, or run plain `vagus init` for a local vault",
+        .0.display()
+    )]
+    NoICloudDrive(PathBuf),
+    #[error(
+        "{} is a broken or non-directory symlink — remove it or restore its target",
+        .0.display()
+    )]
+    BrokenVaultSymlink(PathBuf),
+    #[error("{} is a broken or non-directory symlink", .0.display())]
+    BrokenSymlink(PathBuf),
+    #[error("{} exists and is not a directory", .0.display())]
+    NotADirectory(PathBuf),
+    #[error("{} is already a symlink to {} — refusing to replace it", vault.display(), linked.display())]
+    LinkedElsewhere { vault: PathBuf, linked: PathBuf },
+    #[error(
+        "vault {} and iCloud target {} overlap — neither path was changed",
+        vault.display(),
+        target.display()
+    )]
+    Overlap { vault: PathBuf, target: PathBuf },
+    #[error(
+        "{} contains existing entries and {} already exists. Merge the Markdown into the iCloud target manually; neither path was changed, then re-run `vagus init --icloud`",
+        vault.display(),
+        target.display()
+    )]
+    BothOccupied { vault: PathBuf, target: PathBuf },
+    #[error(
+        "{} contains existing entries. Move or rename that whole vault to the not-yet-existing iCloud target {} (do not move it into an existing Brain directory), then re-run `vagus init --icloud`; neither path was changed",
+        vault.display(),
+        target.display()
+    )]
+    VaultOccupied { vault: PathBuf, target: PathBuf },
+    #[error("iCloud target {} is a symlink; refusing ambiguous setup", .0.display())]
+    TargetIsSymlink(PathBuf),
+    #[error("iCloud target {} exists and is not a directory", .0.display())]
+    TargetNotADirectory(PathBuf),
+    #[error("{} changed during setup; refusing to remove it", .0.display())]
+    ChangedDuringSetup(PathBuf),
+    #[cfg(not(unix))]
+    #[error("--icloud needs symlinks and is only supported on unix")]
+    NeedsUnix,
+    #[error("symlinking {} → {}", vault.display(), target.display())]
+    Symlink {
+        vault: PathBuf,
+        target: PathBuf,
+        source: io::Error,
+    },
+    #[error(transparent)]
+    Safety(#[from] path_safety::Error),
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
 pub const PARA_DIRS: [&str; 5] = [
     "00-Inbox",
     "10-Projects",
@@ -31,17 +89,14 @@ enum SourceState {
 
 pub fn run(cfg: &Config, icloud: bool) -> Result<()> {
     if icloud {
-        let home = dirs::home_dir().context("cannot resolve home directory")?;
-        let target = icloud_brain_dir(&home);
-        let cloud_root = target.parent().expect("fixed iCloud target has a parent");
+        let home = dirs::home_dir().ok_or(Error::NoHome)?;
+        let cloud_root = icloud_drive_dir(&home);
+        let target = cloud_root.join("Brain");
         if !cloud_root.is_dir() {
-            bail!(
-                "iCloud Drive not found at {} — enable iCloud Drive in System Settings, or run plain `vagus init` for a local vault",
-                cloud_root.display()
-            )
+            return Err(Error::NoICloudDrive(cloud_root));
         }
         link_vault(&cfg.vault, &target)?;
-        if crate::path_safety::resolve(&cfg.vault)? == crate::path_safety::resolve(&target)?
+        if path_safety::resolve(&cfg.vault)? == path_safety::resolve(&target)?
             && fs::symlink_metadata(&cfg.vault)
                 .map(|m| !m.file_type().is_symlink())
                 .unwrap_or(false)
@@ -72,140 +127,117 @@ next:
     Ok(())
 }
 
-/// Create (or complete) the vault as a plain directory. A valid directory symlink is allowed; a
-/// broken link or any non-directory is rejected without mutation.
 fn init_local(vault: &Path) -> Result<()> {
     match fs::symlink_metadata(vault) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", vault.display())),
+        Err(e) => return Err(at("inspecting", &vault)(e).into()),
         Ok(meta) if meta.file_type().is_symlink() => {
             if !vault.is_dir() {
-                bail!(
-                    "{} is a broken or non-directory symlink — remove it or restore its target",
-                    vault.display()
-                )
+                return Err(Error::BrokenVaultSymlink(vault.to_path_buf()));
             }
         }
         Ok(meta) if !meta.is_dir() => {
-            bail!("{} exists and is not a directory", vault.display())
+            return Err(Error::NotADirectory(vault.to_path_buf()));
         }
         Ok(_) => {}
     }
     ensure_para(vault)
 }
 
-/// Point `vault` at `target` without ever moving existing notes. The target is not created until all
-/// source/target identity and occupancy checks pass.
 fn link_vault(vault: &Path, target: &Path) -> Result<()> {
-    // Handle symlinks before generic canonical resolution so an idempotent but temporarily dangling
-    // link can be repaired by creating its intended iCloud target.
+    // Before any canonicalizing, so that a dangling link can be repaired by creating its target.
     if let Ok(meta) = fs::symlink_metadata(vault)
         && meta.file_type().is_symlink()
     {
-        let raw =
-            fs::read_link(vault).with_context(|| format!("reading symlink {}", vault.display()))?;
+        let raw = fs::read_link(vault).map_err(at("reading symlink", &vault))?;
         let parent = vault.parent().unwrap_or_else(|| Path::new("/"));
-        let linked = crate::path_safety::resolve_from(&raw, parent)?;
-        let intended = crate::path_safety::resolve(target)?;
+        let linked = path_safety::resolve_from(&raw, parent)?;
+        let intended = path_safety::resolve(target)?;
         if linked != intended {
-            bail!(
-                "{} is already a symlink to {} — refusing to replace it",
-                vault.display(),
-                raw.display()
-            )
+            return Err(Error::LinkedElsewhere {
+                vault: vault.to_path_buf(),
+                linked: raw,
+            });
         }
         validate_target(target)?;
         ensure_para(target)?;
         return Ok(());
     }
 
-    let resolved_vault = crate::path_safety::resolve(vault)?;
-    let resolved_target = crate::path_safety::resolve(target)?;
+    let resolved_vault = path_safety::resolve(vault)?;
+    let resolved_target = path_safety::resolve(target)?;
     if resolved_vault == resolved_target {
-        // `VAGUS_VAULT` already names the iCloud Brain directory: initialize in place, never create a
-        // self-referential symlink.
+        // The vault is already the iCloud folder: never link it to itself.
         validate_target(target)?;
         ensure_para(target)?;
         return Ok(());
     }
-    if crate::path_safety::overlap(vault, target)? {
-        bail!(
-            "vault {} and iCloud target {} overlap — neither path was changed",
-            vault.display(),
-            target.display()
-        )
+    if path_safety::overlap(vault, target)? {
+        return Err(Error::Overlap {
+            vault: vault.to_path_buf(),
+            target: target.to_path_buf(),
+        });
     }
 
     let source_state = inspect_source(vault)?;
     validate_target(target)?;
     if source_state == SourceState::Occupied {
         if target.exists() {
-            bail!(
-                "{} contains existing entries and {} already exists. Merge the Markdown into the iCloud target manually; neither path was changed, then re-run `vagus init --icloud`",
-                vault.display(),
-                target.display()
-            )
+            return Err(Error::BothOccupied {
+                vault: vault.to_path_buf(),
+                target: target.to_path_buf(),
+            });
         }
-        bail!(
-            "{} contains existing entries. Move or rename that whole vault to the not-yet-existing iCloud target {} (do not move it into an existing Brain directory), then re-run `vagus init --icloud`; neither path was changed",
-            vault.display(),
-            target.display()
-        )
+        return Err(Error::VaultOccupied {
+            vault: vault.to_path_buf(),
+            target: target.to_path_buf(),
+        });
     }
 
-    // Mutation begins only after the complete preflight above. Create/complete the target first, so
-    // even a later symlink failure leaves the intended empty iCloud skeleton available for retry.
+    // Nothing has changed until here; the target goes first, so that a failed symlink can be
+    // retried.
     ensure_para(target)?;
     if source_state == SourceState::DisposableParaSkeleton {
         remove_disposable_skeleton(vault)?;
     }
     if let Some(parent) = vault.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(at("creating", &parent))?;
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(target, vault)
-        .with_context(|| format!("symlinking {} → {}", vault.display(), target.display()))?;
+    std::os::unix::fs::symlink(target, vault).map_err(|source| Error::Symlink {
+        vault: vault.to_path_buf(),
+        target: target.to_path_buf(),
+        source,
+    })?;
     #[cfg(not(unix))]
-    bail!("--icloud needs symlinks and is only supported on unix");
+    return Err(Error::NeedsUnix);
     Ok(())
 }
 
-/// Target may be missing or a real directory. A symlink, file, special entry, or unreadable directory
-/// is rejected before mutation. Reading the directory also makes traversal/permission errors fatal.
 fn validate_target(target: &Path) -> Result<()> {
     match fs::symlink_metadata(target) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("inspecting {}", target.display())),
+        Err(e) => Err(at("inspecting", &target)(e).into()),
         Ok(meta) if meta.file_type().is_symlink() => {
-            bail!(
-                "iCloud target {} is a symlink; refusing ambiguous setup",
-                target.display()
-            )
+            Err(Error::TargetIsSymlink(target.to_path_buf()))
         }
-        Ok(meta) if !meta.is_dir() => {
-            bail!(
-                "iCloud target {} exists and is not a directory",
-                target.display()
-            )
-        }
+        Ok(meta) if !meta.is_dir() => Err(Error::TargetNotADirectory(target.to_path_buf())),
         Ok(_) => {
-            // Do not flatten errors. Existing contents are preserved; this is a readability preflight.
-            let entries =
-                fs::read_dir(target).with_context(|| format!("inspecting {}", target.display()))?;
+            // An unreadable target must stop the setup here.
+            let entries = fs::read_dir(target).map_err(at("inspecting", &target))?;
             for entry in entries {
-                entry.with_context(|| format!("reading {}", target.display()))?;
+                entry.map_err(at("reading", &target))?;
             }
             Ok(())
         }
     }
 }
 
-/// Missing, an exactly disposable empty PARA skeleton, or occupied. Anything unfamiliar—including a
-/// symlink/special entry, an extra directory, or any child inside a PARA directory—is occupied.
+// Anything unfamiliar counts as occupied.
 fn inspect_source(vault: &Path) -> Result<SourceState> {
     let meta = match fs::symlink_metadata(vault) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SourceState::Missing),
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", vault.display())),
+        Err(e) => return Err(at("inspecting", &vault)(e).into()),
         Ok(meta) => meta,
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
@@ -213,21 +245,18 @@ fn inspect_source(vault: &Path) -> Result<SourceState> {
     }
 
     let allowed: HashSet<&str> = PARA_DIRS.into_iter().collect();
-    let entries = fs::read_dir(vault).with_context(|| format!("inspecting {}", vault.display()))?;
+    let entries = fs::read_dir(vault).map_err(at("inspecting", &vault))?;
     for entry in entries {
-        let entry = entry.with_context(|| format!("reading {}", vault.display()))?;
+        let entry = entry.map_err(at("reading", &vault))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             return Ok(SourceState::Occupied);
         };
-        let kind = entry
-            .file_type()
-            .with_context(|| format!("inspecting {}", entry.path().display()))?;
+        let kind = entry.file_type().map_err(at("inspecting", &entry.path()))?;
         if !allowed.contains(name) || !kind.is_dir() || kind.is_symlink() {
             return Ok(SourceState::Occupied);
         }
-        let mut children = fs::read_dir(entry.path())
-            .with_context(|| format!("inspecting {}", entry.path().display()))?;
+        let mut children = fs::read_dir(entry.path()).map_err(at("inspecting", &entry.path()))?;
         if children.next().transpose()?.is_some() {
             return Ok(SourceState::Occupied);
         }
@@ -235,49 +264,43 @@ fn inspect_source(vault: &Path) -> Result<SourceState> {
     Ok(SourceState::DisposableParaSkeleton)
 }
 
-/// Remove only a skeleton that still passes the strict inspection. Every operation is non-recursive;
-/// a concurrent/unexpected entry makes `remove_dir` fail rather than deleting it.
+// Never recursive: an unexpected entry makes `remove_dir` fail instead of being deleted.
 fn remove_disposable_skeleton(vault: &Path) -> Result<()> {
     if inspect_source(vault)? != SourceState::DisposableParaSkeleton {
-        bail!(
-            "{} changed during setup; refusing to remove it",
-            vault.display()
-        )
+        return Err(Error::ChangedDuringSetup(vault.to_path_buf()));
     }
     for name in PARA_DIRS {
         let path = vault.join(name);
         match fs::remove_dir(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("removing empty {}", path.display())),
+            Err(e) => return Err(at("removing empty", &path)(e).into()),
         }
     }
-    fs::remove_dir(vault).with_context(|| format!("removing empty {}", vault.display()))
+    Ok(fs::remove_dir(vault).map_err(at("removing empty", vault))?)
 }
 
-/// Create the PARA folders under `root` (idempotent).
 fn ensure_para(root: &Path) -> Result<()> {
     match fs::symlink_metadata(root) {
         Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => {
-            bail!("{} exists and is not a directory", root.display())
+            return Err(Error::NotADirectory(root.to_path_buf()));
         }
         Ok(meta) if meta.file_type().is_symlink() && !root.is_dir() => {
-            bail!("{} is a broken or non-directory symlink", root.display())
+            return Err(Error::BrokenSymlink(root.to_path_buf()));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", root.display())),
+        Err(e) => return Err(at("inspecting", &root)(e).into()),
         _ => {}
     }
     for name in PARA_DIRS {
         let path = root.join(name);
-        fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
+        fs::create_dir_all(&path).map_err(at("creating", &path))?;
     }
     Ok(())
 }
 
-/// Where the vault lives inside iCloud Drive.
-fn icloud_brain_dir(home: &Path) -> PathBuf {
-    home.join("Library/Mobile Documents/com~apple~CloudDocs/Brain")
+fn icloud_drive_dir(home: &Path) -> PathBuf {
+    home.join("Library/Mobile Documents/com~apple~CloudDocs")
 }
 
 pub fn is_icloud_path(path: &Path) -> bool {
@@ -372,7 +395,7 @@ mod tests {
         fs::write(target.join("cloud.md"), "# cloud").unwrap();
 
         let err = link_vault(&vault, &target).unwrap_err();
-        assert!(err.to_string().contains("Merge"), "{err}");
+        assert!(matches!(err, Error::BothOccupied { .. }), "{err}");
         assert_eq!(
             fs::read_to_string(vault.join("00-Inbox/keep.md")).unwrap(),
             "# keep"
@@ -391,7 +414,7 @@ mod tests {
         ensure_para(&vault).unwrap();
         fs::write(vault.join("00-Inbox/keep.md"), "# keep").unwrap();
         let err = link_vault(&vault, &target).unwrap_err();
-        assert!(err.to_string().contains("not-yet-existing"), "{err}");
+        assert!(matches!(err, Error::VaultOccupied { .. }), "{err}");
         assert!(vault.join("00-Inbox/keep.md").is_file());
         assert!(!target.exists());
     }
@@ -448,7 +471,7 @@ mod tests {
 
     #[test]
     fn icloud_paths() {
-        let target = icloud_brain_dir(Path::new("/Users/x"));
+        let target = icloud_drive_dir(Path::new("/Users/x")).join("Brain");
         assert!(is_icloud_path(&target));
         assert!(!is_icloud_path(Path::new("/Users/x/brain")));
     }
