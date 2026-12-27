@@ -1,12 +1,3 @@
-//! `vagus vectors export`: coherent dump of the embedding matrix for offline analysis.
-//!
-//! Writes three files into an explicit `--out`: the vector matrix (`vectors.npy`, NumPy v1.0 C-order
-//! f32, or raw LE f32 `vectors.f32` with `--format f32`), `meta.jsonl` (one row per matrix row, same
-//! order), and `manifest.json` (embedding identity + shape). SQLite rows and identity are read from one
-//! transaction and streamed through fresh staging files. The manifest is published last as the
-//! completion marker. Output paths are resolved fail-closed and may never enter the Markdown vault
-//! (G1). Instrumentation only — no embed/index/RRF change, so no new ADR.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::num::{ParseIntError, TryFromIntError};
@@ -140,7 +131,6 @@ impl ExportFormat {
     }
 }
 
-/// `manifest.json`: the embedding space (G4 identity) + array shape a consumer needs.
 #[derive(Serialize)]
 struct Manifest<'a> {
     embed_model: &'a str,
@@ -153,7 +143,6 @@ struct Manifest<'a> {
     format: &'a str,
 }
 
-/// One `meta.jsonl` line, in matrix-row order.
 #[derive(Serialize)]
 struct MetaRow<'a> {
     i: usize,
@@ -167,7 +156,6 @@ struct MetaRow<'a> {
     vec_key: Option<u64>,
 }
 
-/// Stable `--json` summary (one object).
 #[derive(Serialize)]
 struct Summary<'a> {
     out: String,
@@ -186,8 +174,6 @@ struct Snapshot {
     skipped: i64,
 }
 
-/// Fresh sibling staging directory. It is removed on every error path; successful publication either
-/// renames it into place or disarms cleanup after moving all payloads out.
 struct StageDir {
     path: PathBuf,
     cleanup: bool,
@@ -244,12 +230,11 @@ pub fn export(
     let parent = out.parent().ok_or_else(|| Error::NoParent(out.clone()))?;
     let mut stage = StageDir::create(parent)?;
 
-    // Db::open can apply the same derived-cache schema migrations as doctor/status. The actual export
-    // then reads identity, counts, and rows from one coherent transaction and never loads a model.
+    // Opening applies schema migrations; everything exported then comes from one read transaction.
     let db = Db::open(&cfg.db_path())?;
     let snapshot = write_staged_snapshot(&db, &stage.path, format, || {})?;
 
-    // Re-resolve after staging so an intervening symlink/path change fails closed before publication.
+    // A symlink may have changed while staging.
     let checked = safe_output_path_with_cwd(&out, &cfg.vault, &cwd)?;
     if checked != out {
         return Err(Error::MovedWhileExporting { out, now: checked });
@@ -307,7 +292,7 @@ fn prepare_output(out: &Path, vault: &Path, cwd: &Path, force: bool) -> Result<P
     let parent = out.parent().ok_or_else(|| Error::NoParent(out.clone()))?;
     fs::create_dir_all(parent).map_err(at("creating", &parent))?;
 
-    // Creating missing ancestors can expose a symlink alias not visible in the first lexical pass.
+    // Creating an ancestor can expose a symlink alias.
     let checked = safe_output_path_with_cwd(&out, vault, cwd)?;
     if checked != out {
         return Err(Error::MovedWhileCreating { out, now: checked });
@@ -315,9 +300,7 @@ fn prepare_output(out: &Path, vault: &Path, cwd: &Path, force: bool) -> Result<P
     Ok(out)
 }
 
-/// Resolve relative paths, lexical `..`, existing symlink ancestors, and unresolved suffixes. Refuse
-/// any destination at or below the similarly resolved vault path, including when the vault does not
-/// exist yet. Errors fail closed rather than turning an unreadable path into "outside".
+// Fails closed: a path that can't be read is never taken to be outside the vault.
 fn safe_output_path_with_cwd(out: &Path, vault: &Path, cwd: &Path) -> Result<PathBuf> {
     let out_abs = path_safety::absolute_from(out, cwd)?;
     if let Ok(meta) = fs::symlink_metadata(&out_abs)
@@ -356,8 +339,7 @@ fn flush_and_sync(mut writer: BufWriter<File>, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Stream one coherent SQLite snapshot into fresh staged artifacts. `before_rows` exists solely to
-/// exercise snapshot isolation in tests; production passes a no-op.
+// `before_rows` lets a test write between the snapshot and the rows.
 fn write_staged_snapshot<F>(
     db: &Db,
     stage: &Path,
@@ -414,7 +396,7 @@ where
         |r| r.get(0),
     )?;
 
-    // The transaction has performed reads and therefore fixed its WAL snapshot before the hook.
+    // The reads above have fixed the WAL snapshot.
     before_rows();
 
     let vectors_file = format.vectors_file();
@@ -504,10 +486,8 @@ where
     })
 }
 
-/// Publish staged files. For an existing directory the old manifest is removed first, payloads are
-/// replaced by rename (never opened through a leaf symlink), and the new manifest is renamed last.
-/// Thus any interrupted/failed forced export lacks the completion marker instead of blessing a mixed
-/// dataset. A new output directory is published with one directory rename.
+// The old manifest goes first and the new one comes last, so an interrupted export has no
+// completion marker.
 fn publish_staged(stage: &mut StageDir, out: &Path, force: bool, vectors_file: &str) -> Result<()> {
     match fs::symlink_metadata(out) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -528,11 +508,9 @@ fn publish_staged(stage: &mut StageDir, out: &Path, force: bool, vectors_file: &
         return Err(Error::BecameNonEmpty(out.to_path_buf()));
     }
 
-    // Invalidate any prior completed generation before changing either payload.
     remove_leaf_if_present(&out.join("manifest.json"))?;
     install_staged_file(&stage.path.join(vectors_file), &out.join(vectors_file))?;
     install_staged_file(&stage.path.join("meta.jsonl"), &out.join("meta.jsonl"))?;
-    // Completion marker is always last.
     install_staged_file(
         &stage.path.join("manifest.json"),
         &out.join("manifest.json"),
@@ -562,10 +540,8 @@ fn install_staged_file(src: &Path, dest: &Path) -> Result<()> {
     })
 }
 
-/// NumPy v1.0 header for a C-order (row-major) float32 array of shape `(n, d)`. Dependency-free.
-///
-/// Layout: magic `\x93NUMPY`, version `\x01\x00`, u16-LE header length, then the ASCII dict padded
-/// with spaces so the whole preamble is a multiple of 64 bytes and ends in `\n`.
+// NumPy v1.0: magic, version, u16-LE length, then a dict padded so that the preamble is a multiple
+// of 64 bytes.
 fn npy_header(n: usize, d: usize) -> Vec<u8> {
     let dict = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({n}, {d}), }}");
     const PREAMBLE: usize = 6 + 2 + 2;
@@ -829,7 +805,6 @@ mod tests {
 
         let mut stage = StageDir::create(parent).unwrap();
         fs::write(stage.path.join("vectors.npy"), "new vectors").unwrap();
-        // meta.jsonl is deliberately absent: publication fails after vectors move.
         assert!(publish_staged(&mut stage, &out, true, "vectors.npy").is_err());
         assert!(!out.join("manifest.json").exists());
     }

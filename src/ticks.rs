@@ -1,10 +1,3 @@
-//! `vagus tick` / `vagus fame` / `vagus ticks`: local usage counters and explicit presentation
-//! provenance (ADR 0021/G25).
-//!
-//! These tables are non-rebuildable local user data in `meta.db`, never vault/frontmatter content.
-//! Bare paths increment counters only. The tier-2 search skill opts into versioned rank provenance and
-//! returns events only for notes it actually cites; counter + run + events commit atomically.
-
 use std::collections::HashSet;
 use std::path::{Component, Path};
 
@@ -68,7 +61,6 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// One `vagus tick --json` element: exactly {path, ticks}, both always present (G9a).
 #[derive(Debug, Serialize)]
 struct TickOut {
     path: String,
@@ -94,8 +86,7 @@ fn normalize_tick_path(cfg: &Config, raw: &str) -> Result<String> {
     Ok(rel)
 }
 
-/// Normalize and dedupe one invocation. Provenance events win over duplicate bare paths; duplicate
-/// event paths are rejected (including alias spellings that normalize to the same vault key).
+// An event wins over the same bare path.
 fn prepare_records(
     cfg: &Config,
     paths: &[String],
@@ -132,8 +123,7 @@ fn prepare_records(
     Ok(records)
 }
 
-/// Read cache membership before starting the user-data transaction, then atomically write every
-/// counter/event. Unknown paths still record because `files` is derived and can be empty mid-reindex.
+// An unknown path still counts: `files` is a cache, empty mid-reindex.
 fn record(
     db: &mut Db,
     cfg: &Config,
@@ -217,8 +207,7 @@ pub fn fame(cfg: &Config, limit: usize, all: bool, json: bool) -> Result<()> {
         return Ok(());
     }
     if rows.is_empty() {
-        // Ticks may exist but all be orphaned (vault reorganized outside vagus): don't claim
-        // "no ticks yet" when `--all` would show them.
+        // Every tick may be orphaned, which `--all` shows.
         let orphans = if all { 0 } else { db.orphan_tick_count()? };
         if orphans > 0 {
             println!(
@@ -242,8 +231,6 @@ pub fn fame(cfg: &Config, limit: usize, all: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Stable JSON row for one note+pipeline+corpus group. Grouping prevents medians from silently mixing
-/// unlike binaries/models/caps/context windows or corpus generations.
 #[derive(Serialize)]
 struct RankRow {
     path: String,
@@ -270,8 +257,6 @@ struct RankReport {
     rows: Vec<RankRow>,
 }
 
-/// Descriptive read path for the local presentation log. It cannot measure unretrieved answers and
-/// never claims calibration; ADR 0024 eval remains the acceptance harness.
 pub fn ticks_report(cfg: &Config, limit: usize, all: bool, json: bool) -> Result<()> {
     ensure((1..=MAX_REPORT_LIMIT).contains(&limit), Error::ReportLimit)?;
     let db = Db::open(&cfg.db_path())?;
@@ -684,7 +669,6 @@ mod tests {
         second.events[0]
             .provenance
             .bind_to(&second.run, &second_path);
-        // Corpus is intentionally outside pipeline identity; reports group on both columns.
         second.run.validate().unwrap();
         record(&mut db, &cfg, &[], Some(&second), None).unwrap();
 

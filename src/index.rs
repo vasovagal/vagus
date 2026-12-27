@@ -1,16 +1,3 @@
-//! Vault walk + incremental diff (mtime then sha256), keeping SQLite, tantivy, and usearch in step.
-//!
-//! Paths are stored **vault-relative** so the index is portable and matches the "Brain/ holds only
-//! markdown" model.
-//!
-//! **Durability (ADR 0029).** SQLite autocommits as a run goes, but tantivy persists only on
-//! `commit()`. A processed file's row is therefore written `pending` and blessed only by the checkpoint
-//! commit (every [`CHECKPOINT_FILES`] indexed files or [`CHECKPOINT_INTERVAL`]) that makes its BM25 docs
-//! durable. A killed run loses at most the uncommitted batch's BM25 docs: the next run revisits exactly
-//! the `pending` rows, keeping their stored embeddings when a fresh chunking matches them. The usearch
-//! sidecar is not saved at checkpoints: the f32 BLOBs are the durable
-//! vectors, and a `vec_dirty` flag makes the next run repack the sidecar from them.
-
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -82,36 +69,22 @@ impl Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// Checkpoint cadence (ADR 0029): commit tantivy and bless the batch's `pending` rows after this many
-/// indexed files…
 const CHECKPOINT_FILES: usize = 64;
-/// …or once this long has passed since the last checkpoint, whichever comes first. Embedding dominates
-/// a run, so this bounds the work a kill can throw away.
+// Embedding dominates a run, so this bounds the work a kill can throw away.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 
-/// `meta` flag: a rebuild from an empty index (`reindex`, a chunk-version auto-rebuild, or a first
-/// index) has not finished. Explicit `index`/`reindex` resume it; automatic refreshes defer.
+// Set until a rebuild from an empty index finishes; the explicit commands resume it and automatic
+// refreshes defer.
 const META_REBUILD_PENDING: &str = "rebuild_pending";
-/// `meta` flag: SQLite vectors changed after the usearch sidecar was last saved, so the next run
-/// repacks the sidecar from the BLOBs instead of trusting it.
+// Set while SQLite's vectors are newer than the sidecar, which the next run then repacks.
 const META_VEC_DIRTY: &str = "vec_dirty";
-/// `meta` key: the [`crate::embed::DocRecipe::identity`] the stored vectors were built by (G4).
 const META_EMBED_RECIPE: &str = "embed_recipe";
 
-/// How an index run treats the existing derived stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexMode {
-    /// Normal mtime+hash incremental reconciliation, as run by `vagus index`. Resumes an interrupted
-    /// rebuild.
     Incremental,
-    /// The implicit refresh inside `search`, `add-note`, `file`, and plugin captures. Same as
-    /// `Incremental`, except it will not resume an unfinished rebuild (possibly hours of embedding): it
-    /// warns, touches nothing, and reports [`IndexStats::deferred`] (ADR 0029).
     AutoRefresh,
-    /// Wipe every derived row/store and rebuild the whole vault.
     Full,
-    /// Run normal reconciliation, but force-refresh every existing note whose filesystem mtime is at
-    /// or after `cutoff` even when its cached mtime/hash already match (ADR 0022).
     Since { cutoff: i64 },
 }
 
@@ -140,56 +113,34 @@ pub struct IndexStats {
     pub changed: usize,
     pub unchanged: usize,
     pub removed: usize,
-    /// True for an explicit full rebuild or an identity/chunk-version auto-rebuild.
     pub full_reindex: bool,
-    /// An `AutoRefresh` found an unfinished rebuild and left the index untouched for `vagus index`.
     pub deferred: bool,
-    /// Of `refreshed`: files from an uncommitted batch whose stored chunks and embeddings were reused
-    /// instead of re-embedded (ADR 0029).
     pub reused: usize,
 }
 
-/// Per-step wall-clock timings (milliseconds) for the index sub-steps, accumulated across every
-/// changed/new file in a run. Surfaced by `vagus file --stats` so the embedding bottleneck is
-/// visible.
 #[derive(Debug, Default, Serialize)]
 pub struct IndexTimings {
-    /// Markdown chunking (`chunk_markdown`).
     pub chunk_ms: f64,
-    /// SQLite chunk-row replacement (`db.replace_chunks`).
     pub replace_chunks_ms: f64,
-    /// Building + adding tantivy docs (`lex.replace_file`).
     pub tantivy_add_ms: f64,
-    /// Computing embeddings — the usual bottleneck. Includes the one-time model load on the first
-    /// changed file.
     pub embed_ms: f64,
-    /// Inserting embedding vectors (`db.set_embedding` loop).
     pub insert_embedding_ms: f64,
-    /// Every tantivy checkpoint `commit()` plus the final `wait_merging_threads`.
     pub commit_ms: f64,
-    /// The single post-loop usearch persist: incremental `save()` or a full rebuild-from-BLOBs (ADR 0019).
     pub vector_ms: f64,
 }
 
-/// A run stopped by Ctrl-C. Everything indexed before the interrupt was committed at a checkpoint;
-/// deletions, the rebuild-marker clear, and the usearch repack wait for the next run.
 #[derive(Debug, Error)]
 #[error(
     "interrupted with {remaining} vault file(s) not yet checked; everything before that is committed. Run `vagus index` to resume."
 )]
 pub struct Interrupted {
-    /// Snapshot files the run never reached.
     pub remaining: usize,
 }
 
-/// What an interrupted run left for the next `vagus index`, reported by `vagus doctor` (ADR 0029).
 #[derive(Debug)]
 pub struct Leftovers {
-    /// File rows written by a batch whose tantivy commit never happened.
     pub pending_files: i64,
-    /// A rebuild from an empty index has not finished.
     pub rebuild_unfinished: bool,
-    /// The usearch sidecar predates the SQLite vectors and awaits a repack.
     pub vectors_stale: bool,
 }
 
@@ -201,9 +152,7 @@ pub fn leftovers(db: &Db) -> Result<Leftovers> {
     })
 }
 
-/// The recipe the stored vectors were built by, when it differs from this binary's [`DOC_RECIPE`]
-/// (G4). An index pinned before `embed_recipe` existed has no key and is compared as
-/// [`PRE_PINNING_RECIPE`]; one that never pinned an identity has nothing to differ.
+// An index pinned before `embed_recipe` existed has no key and counts as `PRE_PINNING_RECIPE`.
 pub fn recipe_change(db: &Db) -> Result<Option<String>> {
     let stored = match db.meta_get(META_EMBED_RECIPE)? {
         Some(recipe) => recipe,
@@ -217,9 +166,7 @@ fn index_lock_path(cfg: &Config) -> PathBuf {
     cfg.data_dir.join("index.lock")
 }
 
-/// Exclusive advisory lock on `<data_dir>/index.lock`, held for a whole run and taken before any
-/// derived-store mutation. The kernel releases it when the process exits or is killed, so an
-/// interrupted run can never wedge the next one.
+// The kernel drops the lock when the process dies, so a killed run can't wedge the next one.
 fn lock_index(cfg: &Config) -> Result<fs::File> {
     let path = index_lock_path(cfg);
     let file = fs::OpenOptions::new()
@@ -235,7 +182,6 @@ fn lock_index(cfg: &Config) -> Result<fs::File> {
     }
 }
 
-/// True while some process holds the index lock. Diagnostic only (`vagus doctor`).
 pub fn run_in_progress(cfg: &Config) -> bool {
     fs::File::open(index_lock_path(cfg))
         .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
@@ -255,9 +201,7 @@ fn is_markdown(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Every `*.md` under the vault, skipping hidden dirs (`.obsidian`, `.git`, `.trash`, …).
-/// Returns a complete, sorted snapshot; a walk error is fatal rather than silently making an indexed
-/// note look deleted.
+// A walk error is fatal: skipping it would make an indexed note look deleted.
 pub fn walk_vault(vault: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in WalkDir::new(vault)
@@ -280,9 +224,7 @@ struct VaultFile {
     mtime: f64,
 }
 
-/// Build the complete path+mtime list before mutating any derived store (ADR 0022). Besides giving
-/// `--since` one stable selection snapshot, this prevents a late walk/stat failure from being
-/// mistaken for deletions after an index run has already begun writing.
+// Taken in full before any write, so that a late stat failure can't be mistaken for deletions.
 fn snapshot_vault(vault: &Path) -> Result<Vec<VaultFile>> {
     walk_vault(vault)?
         .into_iter()
@@ -306,31 +248,21 @@ fn mtime_secs(path: &Path) -> io::Result<f64> {
         .unwrap_or(0.0))
 }
 
-/// Exact document text sent to the semantic index. Producer metadata is already represented as its
-/// own bounded chunk, so this same path embeds it without hidden side channels or body mutation.
 fn embedding_documents(chunks: &[Chunk]) -> Vec<String> {
     chunks.iter().map(|chunk| chunk.body.clone()).collect()
 }
 
-/// Reconcile the vault according to `mode`.
-///
-/// Thin wrapper over [`run_timed`] for callers that don't want the per-step timing breakdown.
 pub fn run(cfg: &Config, mode: IndexMode) -> Result<IndexStats> {
     run_timed(cfg, mode, None)
 }
 
-/// Like [`run`], but when `timings` is `Some`, accumulates per-step wall-clock durations
-/// (milliseconds) into it. Passing `None` skips the (negligible) bookkeeping entirely.
-///
-/// Ctrl-C during the run finishes the current file, commits a checkpoint, and returns
-/// [`Interrupted`]; a second Ctrl-C exits immediately.
 pub fn run_timed(
     cfg: &Config,
     mode: IndexMode,
     timings: Option<&mut IndexTimings>,
 ) -> Result<IndexStats> {
     let interrupt = crate::interrupt::Guard::install();
-    // Lazily loaded on the first changed file, so a no-op `index` never loads the model.
+    // Loaded on the first changed file, so that a run with nothing to do never loads the model.
     let mut embedder: Option<Embedder> = None;
     let mut embed = |documents: Vec<String>| -> Result<Vec<Vec<f32>>> {
         let embedder = match &mut embedder {
@@ -352,8 +284,6 @@ pub fn run_timed(
     )
 }
 
-/// The seams [`run_with`] needs from its caller: production wires the real model and the SIGINT
-/// flag; tests substitute a model-free embedder, an injected interrupt, and a tight cadence.
 struct Hooks<'a> {
     embed: &'a mut dyn FnMut(Vec<String>) -> Result<Vec<Vec<f32>>>,
     interrupted: &'a dyn Fn() -> bool,
@@ -364,13 +294,10 @@ struct Hooks<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileOutcome {
     Unchanged,
-    /// Unchanged on disk and in SQLite, but its BM25 docs were re-added from the stored chunks.
     Bm25Healed,
     New,
     Changed,
     Refreshed,
-    /// Left `pending` by a killed batch with stored rows that match a fresh chunking: search docs
-    /// restored, embeddings kept.
     Reused,
 }
 
@@ -393,8 +320,7 @@ fn run_with(
     let _lock = lock_index(cfg)?;
     let db = Db::open(&cfg.db_path())?;
 
-    // Resuming an interrupted rebuild can mean hours of embedding. That is the explicit commands' job,
-    // never a side effect of searching or capturing a note (ADR 0029).
+    // Resuming can take hours of embedding, so it is never a side effect of a search or a capture.
     let rebuild_unfinished = db.meta_get(META_REBUILD_PENDING)?.is_some();
     if mode == IndexMode::AutoRefresh && rebuild_unfinished {
         eprintln!(
@@ -407,11 +333,8 @@ fn run_with(
         });
     }
 
-    // Snapshot every vault path + mtime before any derived-store mutation. `--since` selects from
-    // this list; all modes use it for complete deletion detection (ADR 0022/G26).
     let vault_files = snapshot_vault(&cfg.vault)?;
 
-    // A chunker change reshapes every chunk; force a one-time rebuild so old indexes self-heal.
     let dims = EMBED_DIMS.to_string();
     let mut mode = mode;
     let mut auto_reindex = false;
@@ -425,8 +348,7 @@ fn run_with(
             auto_reindex = true;
         }
     }
-    // An interrupted rebuild under the current identity resumes instead of restarting, even from
-    // `vagus reindex`: the files it already committed are exactly what a restart would re-embed.
+    // The files an interrupted rebuild committed are exactly what a restart would re-embed.
     let resume = rebuild_unfinished
         && db.meta_get("embed_model")?.as_deref() == Some(EMBED_MODEL)
         && db.meta_get("embed_dims")?.as_deref() == Some(dims.as_str())
@@ -445,29 +367,25 @@ fn run_with(
             committed_files(&db)?
         );
     } else if auto_reindex {
-        // The first run after an upgrade re-embeds the whole vault — say so, so a `vagus search`
-        // (which calls this incrementally) isn't silently slow on its first post-upgrade invocation.
         eprintln!("vagus: embedding/chunk format changed — reindexing the whole vault (one-time)…");
     }
     let full_reindex = mode.is_full();
     if full_reindex {
-        // Mark before wiping, so a kill at any later point leaves an index that auto-refresh won't
-        // resume and whose sidecar is known stale.
+        // Marked before the wipe, so that a kill from here on leaves an index automatic refreshes
+        // won't resume.
         db.meta_set(META_REBUILD_PENDING, "1")?;
         db.meta_set(META_VEC_DIRTY, "1")?;
         db.clear_all()?;
         let tantivy_dir = cfg.tantivy_dir();
         absent_is_fine(fs::remove_dir_all(&tantivy_dir)).map_err(at("removing", &tantivy_dir))?;
-        // The usearch sidecar is a derived cache; `clear_all` doesn't touch it, so drop it explicitly
-        // or a stale index would survive the rebuild (ADR 0019/G5).
+        // `clear_all` doesn't touch the sidecar.
         let vector_path = cfg.vector_path();
         absent_is_fine(fs::remove_file(&vector_path)).map_err(at("removing", &vector_path))?;
     }
     let lex = Lex::open(&cfg.tantivy_dir())?;
     let mut writer = lex.writer()?;
 
-    // Guardrail G4: pin / validate the embedding identity: model, dims, and the document recipe. A
-    // pre-pinning index whose recipe still matches gets the key backfilled here, with no rebuild.
+    // An index from before recipes were pinned gets its key here, without a rebuild.
     if !full_reindex
         && let (Some(m), Some(d)) = (db.meta_get("embed_model")?, db.meta_get("embed_dims")?)
         && (m != EMBED_MODEL || d != dims)
@@ -488,8 +406,6 @@ fn run_with(
     db.meta_set("chunk_version", CHUNK_VERSION)?;
 
     let existing = db.existing_files()?;
-    // Files that must be redone despite matching mtime/hash: `pending` rows from a batch whose
-    // checkpoint never committed (ADR 0029), and rows with NULL embeddings (ADR 0022).
     let repair = db.files_needing_repair()?;
     let rebuilding =
         full_reindex || rebuild_unfinished || (existing.is_empty() && !vault_files.is_empty());
@@ -497,12 +413,8 @@ fn run_with(
         db.meta_set(META_REBUILD_PENDING, "1")?;
     }
 
-    // Vector index (ADR 0019). `vindex = Some` ⇒ mutate the existing usearch sidecar incrementally
-    // (add new keys, remove old ones) in lockstep with SQLite + tantivy (G5). `None` ⇒ a full
-    // rebuild-from-BLOBs after the loop: triggered by `reindex`, a missing sidecar, a vec-index
-    // identity/param change, a sidecar left stale by an interrupted run, or a size drift between the
-    // sidecar and the embedded-chunk count. The rebuild repacks the authoritative f32 BLOBs with NO
-    // re-embed (the embedding identity is unchanged, so CHUNK_VERSION/G4 are untouched).
+    // `Some` updates the sidecar as SQLite and tantivy change; `None` repacks it from SQLite after
+    // the loop, without re-embedding.
     let sidecar = cfg.vector_path();
     let vec_dirty_at_start = db.meta_get(META_VEC_DIRTY)?.is_some();
     let vec_meta_ok = !full_reindex
@@ -515,7 +427,6 @@ fn run_with(
         let idx = UsearchIndex::open_writable(&sidecar, EMBED_DIMS)?;
         let embedded =
             db.count("SELECT count(*) FROM chunks WHERE embedding IS NOT NULL")? as usize;
-        // Size drift (e.g. external damage) ⇒ fall back to a clean rebuild.
         if idx.len() == embedded {
             Some(idx)
         } else {
@@ -525,10 +436,8 @@ fn run_with(
         None
     };
 
-    // BM25 self-heal (ADR 0029). Before checkpoints, a run killed after its SQLite writes but before
-    // the single tantivy commit left files blessed in SQLite with no BM25 docs, forever. The totals are
-    // cheap; only a disagreement pays for the per-path census. Files already slated for a full redo
-    // are left to that path.
+    // A killed run can leave notes with no BM25 docs that SQLite calls current; only a disagreement
+    // in totals pays for the per-path census.
     let mut bm25_repair: HashSet<String> = HashSet::new();
     let mut bm25_stale = 0usize;
     if !full_reindex {
@@ -538,7 +447,6 @@ fn run_with(
             let in_db = db.chunk_counts_by_path()?;
             for path in in_lex.keys() {
                 if !existing.contains_key(path) {
-                    // BM25 docs for a note SQLite no longer holds (e.g. a deletion killed before commit).
                     lex.delete_file(&writer, path);
                     bm25_stale += 1;
                 }
@@ -562,7 +470,7 @@ fn run_with(
     };
     let run_started = Instant::now();
     let mut last_checkpoint = Instant::now();
-    // Paths indexed since the last checkpoint: exactly the rows that checkpoint may bless.
+    // Exactly the rows the next checkpoint may mark current.
     let mut batch: Vec<String> = Vec::new();
     let mut embedded_chunks = 0usize;
     let mut bm25_healed = 0usize;
@@ -570,8 +478,8 @@ fn run_with(
 
     for (position, file) in vault_files.into_iter().enumerate() {
         if interrupted() {
-            // Graceful stop: make the work so far durable, but skip deletions (`seen` is incomplete),
-            // the rebuild-marker clear, and the vector repack. The next run owns those.
+            // `seen` is incomplete, so deletions, the rebuild marker and the vector repack wait for
+            // the next run.
             checkpoint(&db, &mut writer, &mut batch, timings.as_deref_mut())?;
             return Err(Interrupted {
                 remaining: total - position,
@@ -581,11 +489,7 @@ fn run_with(
         let VaultFile { abs, rel, mtime } = file;
         seen.insert(rel.clone());
 
-        // `reindex --since` is normal incremental reconciliation plus a forced refresh set. The
-        // mtime is filesystem metadata from the complete pre-write snapshot — never frontmatter.
-        // A file in `repair` looks current by mtime/hash but some store never durably received it;
-        // treat it as an implicit repair selection so every G5 store is retried instead of blessing
-        // the partial state forever.
+        // A file in `repair` looks current, but some store never received it.
         let prior = existing.get(&rel);
         let window_selected = mode.force_refresh(mtime);
         let incomplete = prior.is_some() && repair.contains(&rel);
@@ -599,7 +503,6 @@ fn run_with(
                 && let Some((old_mtime, _)) = prior
                 && (*old_mtime - mtime).abs() < f64::EPSILON
             {
-                // fast path: mtime unchanged and not explicitly selected
                 break 'file heal_bm25(&db, &lex, &writer, &rel, &bm25_repair)?;
             }
 
@@ -609,22 +512,16 @@ fn run_with(
                 && let Some((_, old_sha)) = prior
                 && *old_sha == sha
             {
-                // Content identical (touch / checkout): just refresh mtime. A selected file
-                // deliberately bypasses this shortcut so all three stores are repaired even when hash
-                // metadata agrees.
+                // A selected file skips this shortcut so that every store is rewritten.
                 db.upsert_file(&rel, mtime, &sha, now_unix())?;
                 break 'file heal_bm25(&db, &lex, &writer, &rel, &bm25_repair)?;
             }
 
-            // New or changed content. From here until the final save the sidecar on disk disagrees
-            // with SQLite, so flag it before the first vector write.
+            // From here until the final save the sidecar disagrees with SQLite.
             mark_vectors_dirty(&db, &mut vec_marked)?;
-            // Persist the file row first (chunks FK-reference it), as `pending`: it is not current
-            // until the next checkpoint commit makes its tantivy docs durable (ADR 0029).
+            // The file row goes first because chunks reference it.
             db.upsert_file_pending(&rel, mtime, &sha, now_unix())?;
             let text = String::from_utf8_lossy(&bytes);
-            // Note-level indexed filters (ADR 0017): `created_at` (frontmatter `created`, else mtime —
-            // G3) and `source` (frontmatter `source`, else NULL), attached to every chunk of this note.
             let fm = parse_frontmatter(&text);
             let created_at = note_created_at_secs(fm.created.as_deref(), mtime);
 
@@ -634,17 +531,15 @@ fn run_with(
                 t.chunk_ms += elapsed_ms(t0);
             }
 
-            // A file left `pending` by a killed batch usually already holds exactly what this redo
-            // would write; only its tantivy docs never became durable. Keep the embeddings when the
-            // stored rows provably match (see `reusable_embeddings`). An explicit `--since` selection
-            // asks for a forced rebuild, and NULL-embedding repairs fail the match, so both re-embed.
+            // A killed batch usually already holds what this redo would write, so its embeddings
+            // are kept when the rows provably match.
             if incomplete
                 && !window_selected
                 && let Some(stored) = reusable_embeddings(&db, &rel, &chunks)?
             {
                 db.set_note_filters(&rel, Some(created_at), fm.source.as_deref())?;
-                // Pending rows imply `vec_dirty`, so the sidecar is normally repacked from the BLOBs
-                // after the loop. Mirror the vectors anyway in case it is being mutated in place.
+                // The sidecar is normally repacked after the loop; this covers one being updated in
+                // place.
                 if let Some(vi) = vindex.as_ref() {
                     for StoredVector { chunk_id, vector } in &stored {
                         vi.remove(key_for(chunk_id))?;
@@ -660,8 +555,7 @@ fn run_with(
             }
 
             let t0 = Instant::now();
-            // The OLD chunk ids (pre-replacement) drive incremental vector removal (G5): on a changed
-            // file the new chunk set can differ, so we remove every old key then add every new one.
+            // The ids from before the replacement: a changed file may have a different chunk set.
             let old_ids =
                 db.replace_chunks(&rel, &chunks, Some(created_at), fm.source.as_deref())?;
             if let Some(t) = timings.as_mut() {
@@ -691,8 +585,6 @@ fn run_with(
                 let t0 = Instant::now();
                 for (c, v) in chunks.iter().zip(&vecs) {
                     db.set_embedding(&c.id, v)?;
-                    // Mirror the vector into the usearch sidecar in lockstep (G5) when mutating
-                    // incrementally; the full-rebuild path repacks everything after the loop instead.
                     if let Some(vi) = vindex.as_ref() {
                         vi.add(key_for(&c.id), v)?;
                     }
@@ -744,11 +636,10 @@ fn run_with(
         }
     }
 
-    // Deletions: indexed files no longer on disk.
     for path in existing.keys() {
         if !seen.contains(path) {
             mark_vectors_dirty(&db, &mut vec_marked)?;
-            let removed = db.delete_file(path)?; // chunk ids, for tantivy + vector cleanup (G5)
+            let removed = db.delete_file(path)?;
             if let Some(vi) = vindex.as_ref() {
                 for id in &removed {
                     vi.remove(key_for(id))?;
@@ -761,13 +652,11 @@ fn run_with(
 
     checkpoint(&db, &mut writer, &mut batch, timings.as_deref_mut())?;
     let t0 = Instant::now();
-    // Let tantivy's merge policy finish any scheduled merges so segments stay bounded instead of
-    // accumulating across checkpoint commits (the writer would otherwise drop before they run).
+    // Dropping the writer would cancel scheduled merges and let segments pile up.
     writer.wait_merging_threads()?;
     if let Some(t) = timings.as_mut() {
         t.commit_ms += elapsed_ms(t0);
     }
-    // Every snapshot file is now durable in SQLite and tantivy.
     if rebuilding {
         db.meta_delete(META_REBUILD_PENDING)?;
     }
@@ -786,11 +675,7 @@ fn run_with(
         eprintln!("vagus: dropped full-text docs for {bm25_stale} note(s) no longer indexed");
     }
 
-    // Persist the vector index after the tantivy commit (G5: the stores move together). Either save
-    // the incrementally-mutated index, or do the one-time full rebuild from the now-current f32 BLOBs
-    // (no re-embed). A run with no vector mutation skips the save (the sidecar is already current).
-    // Forced repairs count: `vec_marked` is set by every new/changed/refreshed/deleted file, so their
-    // in-memory usearch mutations are never discarded at process exit (ADR 0022/G5).
+    // After the tantivy commit, so that the stores move together.
     let t0 = Instant::now();
     match &vindex {
         Some(vi) if vec_marked => vi.save(&sidecar)?,
@@ -809,9 +694,7 @@ fn run_with(
     Ok(stats)
 }
 
-/// Make the work so far durable: commit tantivy, then bless the `pending` rows of the files this batch
-/// indexed. The order is the invariant — a row never looks current before its BM25 docs are on disk
-/// (ADR 0029). Rows a killed run left pending are not in `batch` until this run redoes them.
+// The commit comes first: a row must never look current before its BM25 docs are on disk.
 fn checkpoint(
     db: &Db,
     writer: &mut IndexWriter,
@@ -828,29 +711,20 @@ fn checkpoint(
     Ok(())
 }
 
-/// The stored embeddings of `rel`, if its rows provably hold what a full redo of `chunks` would write
-/// (ADR 0029): the same chunk set (id, ord, kind, heading, body) with every embedding present at full
-/// dimension.
-///
-/// Why that is enough: an embedding is a function of the chunk body alone under the pinned identity
-/// (G4 refuses incremental runs across a model or recipe change; chunk-version changes wipe), and a
-/// non-NULL embedding is only ever written for the body stored beside it — `replace_chunks` inserts
-/// rows NULL in one transaction, and `set_embedding` fills them from that same chunk list. So equal
-/// bodies mean equal vectors, whichever run or crash left the rows. A matching sha proves nothing:
-/// `upsert_file_pending` stamps the new hash before `replace_chunks`, so a crash between them leaves
-/// the new hash over the OLD, fully embedded rows. Comparing bodies catches exactly that.
 struct StoredVector {
     chunk_id: String,
     vector: Vec<f32>,
 }
 
+// Compares bodies, not hashes: a crash can leave a file's new hash over its old, fully embedded
+// chunks.
 fn reusable_embeddings(db: &Db, rel: &str, chunks: &[Chunk]) -> Result<Option<Vec<StoredVector>>> {
     let stored = db.chunk_rows_with_embeddings(rel)?;
     if stored.len() != chunks.len() {
         return Ok(None);
     }
     let mut vectors = Vec::with_capacity(stored.len());
-    // `chunk_markdown` assigns ords sequentially and rows come back ORDER BY ord: compare by position.
+    // Both sides are in ord order.
     for (
         StoredChunk {
             chunk: row,
@@ -875,8 +749,7 @@ fn reusable_embeddings(db: &Db, rel: &str, chunks: &[Chunk]) -> Result<Option<Ve
     Ok(Some(vectors))
 }
 
-/// Record, once per run and before the first SQLite vector change, that the sidecar on disk is
-/// about to go stale. Cleared only after the post-loop save.
+// Written before the first vector change and cleared only after the sidecar is saved.
 fn mark_vectors_dirty(db: &Db, marked: &mut bool) -> Result<()> {
     if !*marked {
         db.meta_set(META_VEC_DIRTY, "1")?;
@@ -885,9 +758,7 @@ fn mark_vectors_dirty(db: &Db, marked: &mut bool) -> Result<()> {
     Ok(())
 }
 
-/// Exit for a file whose disk content and SQLite rows are current. If the census found its BM25 docs
-/// out of step, re-add them from the stored chunk rows — the exact text tantivy indexes — so the
-/// repair needs no read, chunking, or embedding.
+// The stored chunks are the text tantivy indexes, so this repair reads and embeds nothing.
 fn heal_bm25(
     db: &Db,
     lex: &Lex,
@@ -922,7 +793,6 @@ fn human_elapsed(elapsed: Duration) -> String {
     }
 }
 
-/// Milliseconds since `start`, as `f64`.
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
@@ -948,7 +818,6 @@ mod tests {
         };
         let v: serde_json::Value = serde_json::to_value(&t).unwrap();
         let obj = v.as_object().unwrap();
-        // Stable shape (G13): exactly these keys, no more, no less.
         let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
         keys.sort_unstable();
         assert_eq!(
@@ -1001,15 +870,11 @@ mod tests {
 
     #[test]
     fn since_reindex_force_refreshes_a_matching_file_even_when_mtime_agrees() {
-        // Empty Markdown yields no chunks, so this exercises the real three-store index path without
-        // loading/downloading the embedding model.
         let (_dir, cfg) = empty_note_cfg("reindex-since-force");
         fs::write(cfg.vault.join("recent.md"), "").unwrap();
         run(&cfg, IndexMode::Full).unwrap();
         {
             let db = Db::open(&cfg.db_path()).unwrap();
-            // Simulate stale derived content while the file's cached mtime/hash remain perfectly
-            // current. The forced window must bypass both shortcuts and remove this bogus row.
             let bogus = sha256_hex(b"bogus chunk");
             db.conn
                 .execute(
@@ -1070,8 +935,6 @@ mod tests {
 
     #[test]
     fn incremental_retries_incomplete_embedding_rows_despite_matching_mtime() {
-        // Model-free interrupted-run fixture: an empty note should have no chunks, but the prior run
-        // blessed its current file metadata before dying with one replacement row still unembedded.
         let (_dir, cfg) = empty_note_cfg("index-incomplete-repair");
         fs::write(cfg.vault.join("partial.md"), "").unwrap();
         run(&cfg, IndexMode::Full).unwrap();
@@ -1103,8 +966,6 @@ mod tests {
 
         fs::remove_file(cfg.vault.join("gone.md")).unwrap();
         fs::write(cfg.vault.join("new.md"), "").unwrap();
-        // A future cutoff selects no file. `new.md` must still be indexed because --since augments
-        // normal reconciliation rather than creating an intentionally incomplete local index.
         let stats = run(
             &cfg,
             IndexMode::Since {
@@ -1121,10 +982,6 @@ mod tests {
         assert!(!files.contains_key("gone.md"));
     }
 
-    // `vagus reindex` runs the REAL wipe path (clear_all + tantivy/usearch removal) and must
-    // preserve counters, provenance runs, and events — user data, not a derived cache
-    // (ADR 0021/G25). An empty vault keeps the embedder unloaded (it is lazy), so this stays a cheap
-    // unit test. CHUNK_VERSION auto-reindex calls the same clear_all.
     #[test]
     fn reindex_preserves_ticks() {
         let dir = crate::util::testdir::TempDir::new("reindex-ticks");
@@ -1167,9 +1024,6 @@ mod tests {
         assert_eq!(db.count("SELECT count(*) FROM tick_events").unwrap(), 1);
     }
 
-    // --- checkpoints, resume, and BM25 self-heal (ADR 0029) --------------------------------------
-
-    /// A vault of content notes, one distinctive word each, so BM25 can name every note.
     fn content_vault(tag: &str, words: &[&str]) -> (crate::util::testdir::TempDir, Config) {
         let (dir, cfg) = empty_note_cfg(tag);
         for word in words {
@@ -1182,8 +1036,6 @@ mod tests {
         (dir, cfg)
     }
 
-    /// Model-free stand-in for the embedder. Counts calls (one per file with chunks), records every
-    /// embedded document, and can crash on a given call or raise the interrupt after N calls.
     #[derive(Default)]
     struct Fake {
         calls: Cell<usize>,
@@ -1255,7 +1107,6 @@ mod tests {
         Lex::open(&cfg.tantivy_dir()).unwrap().num_docs().unwrap()
     }
 
-    /// Every store agrees and nothing is left for a later run.
     fn assert_stores_agree(cfg: &Config) {
         let db = Db::open(&cfg.db_path()).unwrap();
         let chunks = db.count("SELECT count(*) FROM chunks").unwrap();
@@ -1281,8 +1132,6 @@ mod tests {
 
     #[test]
     fn a_killed_run_never_blesses_uncommitted_files_and_the_next_index_heals_bm25() {
-        // The 2026-09-10 shape: a reindex dies after SQLite holds fully embedded files but before
-        // tantivy ever committed them. One batch for the whole run mirrors the old single commit.
         let words = ["alphaword", "bravoword", "charlieword"];
         let (_dir, cfg) = content_vault("index-killed-reindex", &words);
         let crash = Fake {
@@ -1310,7 +1159,6 @@ mod tests {
             assert!(leftovers(&db).unwrap().rebuild_unfinished);
         }
 
-        // The refresh inside `vagus search` must not pick up the rebuild.
         let auto = Fake::default();
         let stats = auto.run(&cfg, IndexMode::AutoRefresh, usize::MAX).unwrap();
         assert!(stats.deferred);
@@ -1364,7 +1212,6 @@ mod tests {
             );
         }
 
-        // `vagus reindex` again resumes rather than wiping the committed half.
         let resume = Fake::default();
         let stats = resume.run(&cfg, IndexMode::Full, 1).unwrap();
         assert_eq!(resume.calls.get(), 2, "only the two unfinished files embed");
@@ -1422,8 +1269,6 @@ mod tests {
         let (_dir, cfg) = content_vault("index-bm25-self-heal", &words);
         Fake::default().run(&cfg, IndexMode::Full, 64).unwrap();
 
-        // An index already in the stranded state: alphaword.md is blessed and embedded in SQLite but
-        // has no BM25 docs, and tantivy holds docs for a path SQLite never had.
         {
             let lex = Lex::open(&cfg.tantivy_dir()).unwrap();
             let mut writer = lex.writer().unwrap();
@@ -1449,7 +1294,7 @@ mod tests {
         assert!(!bm25_finds(&cfg, "alphaword"));
 
         let heal = Fake {
-            crash_on_call: Some(1), // any embedding would be a wasted re-embed
+            crash_on_call: Some(1),
             ..Fake::default()
         };
         let stats = heal.run(&cfg, IndexMode::Incremental, 64).unwrap();
@@ -1476,7 +1321,6 @@ mod tests {
 
     #[test]
     fn a_checkpoint_blesses_only_the_files_it_committed() {
-        // A killed run leaves bravoword.md embedded and charlieword.md half-done, both pending.
         let (_dir, cfg) = content_vault("index-checkpoint-scope", &["bravoword", "charlieword"]);
         let crash = Fake {
             crash_on_call: Some(2),
@@ -1484,8 +1328,6 @@ mod tests {
         };
         assert!(crash.run(&cfg, IndexMode::Full, usize::MAX).is_err());
 
-        // The next run checkpoints a new note that sorts first, then stops before reaching the
-        // leftovers. Its checkpoints must not bless rows it never redid.
         fs::write(
             cfg.vault.join("alphaword.md"),
             "# alphaword\n\nThis note is about alphaword.\n",
@@ -1519,7 +1361,6 @@ mod tests {
         assert_stores_agree(&cfg);
     }
 
-    /// Every stored vector of `path` is in the usearch sidecar and finds itself at cosine ~1.
     fn vectors_findable(cfg: &Config, path: &str) -> bool {
         let db = Db::open(&cfg.db_path()).unwrap();
         let index = UsearchIndex::view(&cfg.vector_path(), EMBED_DIMS).unwrap();
@@ -1532,8 +1373,6 @@ mod tests {
             })
     }
 
-    /// What a crash right after `upsert_file_pending` leaves: the file's current hash and mtime,
-    /// flagged pending, over whatever chunk rows were already stored.
     fn stamp_pending(cfg: &Config, rel: &str) {
         let note = cfg.vault.join(rel);
         let db = Db::open(&cfg.db_path()).unwrap();
@@ -1550,13 +1389,11 @@ mod tests {
     fn a_killed_batch_with_unchanged_content_resumes_without_re_embedding() {
         let words = ["alphaword", "bravoword", "charlieword", "deltaword"];
         let (_dir, cfg) = content_vault("index-reuse-batch", &words);
-        // One batch; die embedding the fourth note, so three notes sit fully embedded but uncommitted.
         let crash = Fake {
             crash_on_call: Some(4),
             ..Fake::default()
         };
         assert!(crash.run(&cfg, IndexMode::Full, usize::MAX).is_err());
-        // Drop the half-done note, leaving nothing the model is needed for.
         fs::remove_file(cfg.vault.join("deltaword.md")).unwrap();
 
         let resume = Fake::default();
@@ -1584,7 +1421,6 @@ mod tests {
             "# alphaword\n\nRevised after indexing, now about zuluword.\n",
         )
         .unwrap();
-        // The new hash lands over the OLD rows, whose embeddings are complete.
         stamp_pending(&cfg, "alphaword.md");
         Db::open(&cfg.db_path())
             .unwrap()
@@ -1632,14 +1468,12 @@ mod tests {
     fn reuse_rewrites_note_level_created_at_and_source() {
         let (_dir, cfg) = content_vault("index-reuse-filters", &["alphaword"]);
         Fake::default().run(&cfg, IndexMode::Full, 64).unwrap();
-        // Same body, new lifecycle frontmatter: identical chunks, different filter columns.
         fs::write(
             cfg.vault.join("alphaword.md"),
             "---\ncreated: 2020-01-02T03:04\nsource: slack\n---\n# alphaword\n\nThis note is about alphaword.\n",
         )
         .unwrap();
         stamp_pending(&cfg, "alphaword.md");
-        // Deliberately no `vec_dirty`: exercises the in-place sidecar path as well as the repack.
 
         let resume = Fake::default();
         let stats = resume.run(&cfg, IndexMode::Incremental, 64).unwrap();
@@ -1672,7 +1506,6 @@ mod tests {
         assert_stores_agree(&cfg);
     }
 
-    /// Stamps the index as built by another document recipe: scenario A's prefix change.
     fn pin_another_recipe(cfg: &Config) {
         let recipe = DocRecipe {
             prefix: "title: {title} | text: ",
@@ -1696,7 +1529,6 @@ mod tests {
         let (_dir, cfg) = content_vault("index-recipe-changed", &["alphaword", "bravoword"]);
         Fake::default().run(&cfg, IndexMode::Full, 64).unwrap();
         pin_another_recipe(&cfg);
-        // Its vectors would land next to the old recipe's.
         fs::write(
             cfg.vault.join("charlieword.md"),
             "# charlieword\n\nThis note is about charlieword.\n",
@@ -1735,8 +1567,6 @@ mod tests {
 
     #[test]
     fn an_interrupted_rebuild_neither_resumes_nor_reuses_vectors_across_a_recipe_change() {
-        // Scenario B: a reindex dies with two notes fully embedded but uncommitted, then the recipe
-        // changes. Without the change both would resume on reuse alone (see the backfill test).
         let words = ["alphaword", "bravoword", "charlieword"];
         let (_dir, cfg) = content_vault("index-recipe-resume", &words);
         let crash = Fake {
@@ -1770,9 +1600,8 @@ mod tests {
 
     #[test]
     fn an_index_from_before_the_recipe_was_pinned_backfills_it_without_re_embedding() {
-        // vagus 0.13.1 and earlier pinned no `embed_recipe`; their vectors came from
-        // PRE_PINNING_RECIPE. While that equals DOC_RECIPE the upgrade is free. Once DOC_RECIPE
-        // moves, these runs must refuse instead, and this test flips with it.
+        // Once `DOC_RECIPE` moves away from `PRE_PINNING_RECIPE` these runs must refuse, and this
+        // test flips.
         let words = ["alphaword", "bravoword", "charlieword"];
         let forget_recipe = |cfg: &Config| {
             Db::open(&cfg.db_path())
@@ -1781,7 +1610,6 @@ mod tests {
                 .unwrap();
         };
 
-        // A complete index, refreshed by the first search after the upgrade.
         let (_dir, cfg) = content_vault("index-recipe-backfill", &words);
         Fake::default().run(&cfg, IndexMode::Full, 64).unwrap();
         forget_recipe(&cfg);
@@ -1797,7 +1625,6 @@ mod tests {
         );
         assert_stores_agree(&cfg);
 
-        // An interrupted rebuild from before pinning resumes and reuses its vectors.
         let (_resume_dir, cfg) = content_vault("index-recipe-backfill-resume", &words);
         let crash = Fake {
             crash_on_call: Some(3),

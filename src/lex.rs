@@ -1,10 +1,3 @@
-//! Full-text (BM25) index via tantivy.
-//!
-//! tantivy has no in-place update: per changed file we `delete_term` on the exact `path` term, then
-//! re-`add_document` the file's chunks, then a single `commit()` (guardrail G6). The index is keyed
-//! by the same vault-relative `path` and `chunk_id` as the SQLite store so the two stay consistent
-//! off one hash-diff (G5).
-
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -58,9 +51,7 @@ pub struct Lex {
 
 fn schema() -> (Schema, Fields) {
     let mut b = Schema::builder();
-    // `path`: exact single-token string, indexed so we can delete-by-term.
     let path = b.add_text_field("path", STRING);
-    // `chunk_id`: stored so search can retrieve it and join back to SQLite.
     let chunk_id = b.add_text_field("chunk_id", STRING | STORED);
     let text_opts = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
@@ -98,12 +89,11 @@ impl Lex {
         Ok(self.index.writer(WRITER_HEAP)?)
     }
 
-    /// Delete a file's existing docs (by exact path term).
     pub fn delete_file(&self, writer: &IndexWriter, path: &str) {
         writer.delete_term(Term::from_field_text(self.fields.path, path));
     }
 
-    /// Delete-then-add a file's chunks. Caller commits once after a batch.
+    // tantivy has no in-place update; the caller commits once a batch.
     pub fn replace_file(&self, writer: &IndexWriter, path: &str, chunks: &[Chunk]) -> Result<()> {
         writer.delete_term(Term::from_field_text(self.fields.path, path));
         for c in chunks {
@@ -117,19 +107,16 @@ impl Lex {
         Ok(())
     }
 
-    /// BM25 search over body + heading. Returns (chunk_id, bm25_score) in rank order (best first).
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<(String, f32)>> {
         let reader = self.index.reader()?;
         let searcher = reader.searcher();
-        // OR-by-default (QueryParser default): better recall; BM25 ranks, and RRF fuses with the
-        // semantic side. The fallback below only handles parse errors from query punctuation.
+        // Terms are ORed for recall; the fallback handles only punctuation that the parser rejects.
         let parser =
             QueryParser::for_index(&self.index, vec![self.fields.body, self.fields.heading]);
 
         let parsed = match parser.parse_query(query) {
             Ok(q) => q,
             Err(_) => {
-                // Sanitize: keep alphanumerics + spaces, OR the terms.
                 let safe: String = query
                     .chars()
                     .map(|c| if c.is_alphanumeric() { c } else { ' ' })
@@ -145,7 +132,6 @@ impl Lex {
             }
         };
 
-        // 0.26: plain TopDocs is not a Collector; pick an ordering (relevance).
         let hits: Vec<(f32, DocAddress)> = searcher.search(
             &*parsed,
             &TopDocs::with_limit(limit.max(1)).order_by_score(),
@@ -160,8 +146,6 @@ impl Lex {
         Ok(out)
     }
 
-    /// Live (non-deleted) documents across committed segments. Compared with SQLite's chunk count to
-    /// detect BM25 docs stranded by an interrupted run (ADR 0029).
     pub fn num_docs(&self) -> Result<u64> {
         Ok(self
             .index
@@ -171,9 +155,7 @@ impl Lex {
             .sum())
     }
 
-    /// Live document count per exact `path` term across committed segments. Walks the term
-    /// dictionary instead of stored fields (`path` is not stored), so the cost is one posting list per
-    /// indexed note; the indexer pays it only when [`Self::num_docs`] disagrees with SQLite.
+    // Walks the term dictionary because `path` isn't stored.
     pub fn doc_counts_by_path(&self) -> Result<HashMap<String, u64>> {
         let reader = self
             .index
@@ -201,8 +183,6 @@ impl Lex {
         Ok(counts)
     }
 
-    /// Segment-level stats from the tantivy index. A high segment count = fragmentation (per-file
-    /// commits create segments until tantivy's merge policy consolidates them).
     pub fn segment_stats(&self) -> Result<SegmentStats> {
         let metas = self.index.searchable_segment_metas()?;
         Ok(SegmentStats {
@@ -212,8 +192,6 @@ impl Lex {
         })
     }
 
-    /// Force-merge all segments into one and garbage-collect the old files — physically dropping
-    /// tombstoned docs. Cheap vs `reindex`: it only rewrites the inverted index, not the embeddings.
     pub fn compact(&self) -> Result<()> {
         let ids = self.index.searchable_segment_ids()?;
         let mut writer: IndexWriter = self.index.writer(WRITER_HEAP)?;
@@ -226,7 +204,6 @@ impl Lex {
     }
 }
 
-/// Tantivy segment statistics (segment count indicates fragmentation).
 #[derive(Debug, Default)]
 pub struct SegmentStats {
     pub segments: usize,

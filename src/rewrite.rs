@@ -1,10 +1,3 @@
-//! Tier-1 local generative query rewriter (ADR 0016): candle + qmd's fine-tuned Qwen3-1.7B GGUF.
-//!
-//! Feature-gated behind `generate`. Offline, no daemon (G14); the model is lazily downloaded to the
-//! model cache **outside iCloud** (G6/G10) on first use. The model emits typed `lex:`/`vec:`/`hyde:`
-//! variants (aping qmd's output protocol); `vagus search --smart` routes each to the right retriever
-//! and fuses (G19). This is tier-1 generation: the in-skill Opus path (tier-2) is the SOTA sibling.
-
 use std::path::Path;
 
 use candle_core::quantized::gguf_file;
@@ -38,16 +31,13 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-// qmd's fine-tuned expansion model (the faithful ape) + the upstream tokenizer (the GGUF repo has
-// none). Overridable via env so the model is swappable without a rebuild.
+// The GGUF repository ships no tokenizer.
 const GGUF_REPO: &str = "tobil/qmd-query-expansion-1.7B-gguf";
 const GGUF_FILE: &str = "qmd-query-expansion-1.7B-q4_k_m.gguf";
 const TOKENIZER_REPO: &str = "Qwen/Qwen3-1.7B";
 
-// Qwen3 non-thinking sampling (qmd's values); greedy (temp 0) causes repetition loops.
-// `/no_think` expansion is a handful of typed `lex:/vec:/hyde:` lines (~70 tokens before EOS), so this
-// ceiling is hit only on a pathological non-terminating generation; at CPU decode rates (~15-20 tok/s)
-// 192 bounds that worst case to a few seconds instead of ~30s, without clipping real output.
+// Greedy decoding loops, so sampling stays on; only a generation that never ends reaches this token
+// limit.
 const MAX_NEW_TOKENS: usize = 192;
 const REPEAT_LAST_N: usize = 64;
 const REPEAT_PENALTY: f32 = 1.1;
@@ -79,11 +69,8 @@ pub struct Variant {
     pub text: String,
 }
 
-/// Cache key for an expansion (Fix C / ADR 0016): the query folded together with the full generation
-/// identity — model repo/file/tokenizer (incl. the `VAGUS_REWRITE_*` env overrides) plus every
-/// sampling parameter and the token cap. Because expansion is deterministic (fixed `SEED`), the same
-/// inputs always yield the same output, and any change to the model or decoding produces a different
-/// key — so a stale expansion is never served.
+// Covers everything that shapes the output, so that a change of model or sampling never serves a
+// stale expansion.
 pub fn expansion_cache_key(query: &str) -> String {
     let repo = std::env::var("VAGUS_REWRITE_REPO").unwrap_or_else(|_| GGUF_REPO.to_string());
     let file = std::env::var("VAGUS_REWRITE_FILE").unwrap_or_else(|_| GGUF_FILE.to_string());
@@ -95,10 +82,7 @@ pub fn expansion_cache_key(query: &str) -> String {
     crate::util::sha256_hex(canonical.as_bytes())
 }
 
-/// Pick the rewriter's compute device. On macOS, prefer the Metal GPU — candle ships dedicated
-/// quantized matmul kernels, a large speedup for the token-by-token decode over CPU `gemm` (ADR 0016)
-/// — falling back to CPU if Metal can't initialize. Every other platform uses CPU. The binary stays
-/// self-contained: Metal.framework is a macOS system framework (ADR 0014/G13).
+// candle's Metal kernels decode far faster than its CPU path.
 #[cfg(target_os = "macos")]
 fn select_device() -> Device {
     match Device::new_metal(0) {
@@ -123,7 +107,6 @@ pub struct Rewriter {
 }
 
 impl Rewriter {
-    /// Load the model + tokenizer (downloading both to `cache_dir` on first use).
     pub fn new(cache_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(cache_dir).map_err(at("creating", cache_dir))?;
         let repo = std::env::var("VAGUS_REWRITE_REPO").unwrap_or_else(|_| GGUF_REPO.to_string());
@@ -169,8 +152,6 @@ impl Rewriter {
         })
     }
 
-    /// Expand `query` into typed variants; falls back to original-query variants if generation
-    /// yields nothing parseable.
     pub fn expand(&mut self, query: &str) -> Result<Vec<Variant>> {
         let raw = self.generate(query)?;
         let mut variants = parse_variants(&raw, query);
@@ -182,7 +163,7 @@ impl Rewriter {
 
     fn generate(&mut self, query: &str) -> Result<String> {
         self.model.clear_kv_cache();
-        // The expansion model's chat template (no system message); `/no_think` suppresses CoT.
+        // `/no_think` turns off the model's reasoning.
         let prompt = format!(
             "<|im_start|>user\n/no_think Expand this search query: {query}<|im_end|>\n<|im_start|>assistant\n"
         );
@@ -197,8 +178,7 @@ impl Rewriter {
             },
         );
 
-        // Prefill the whole prompt at offset 0, then decode one token at a time, telling the model the
-        // running KV-cache position via `offset` (prompt_len + tokens generated so far).
+        // `offset` is the position in the KV cache.
         let input = Tensor::new(prompt_ids.as_slice(), &self.device)?.unsqueeze(0)?;
         let logits = self.model.forward(&input, 0)?.squeeze(0)?;
         let mut next = lp.sample(&logits)?;
@@ -228,7 +208,6 @@ impl Rewriter {
     }
 }
 
-/// `vagus rewrite "<query>"`: print the typed expansion lines (for inspection / composition).
 pub fn run_cli(cfg: &Config, query: &str) -> Result<()> {
     let mut rw = Rewriter::new(&cfg.cache_dir)?;
     for v in rw.expand(query)? {
@@ -237,8 +216,7 @@ pub fn run_cli(cfg: &Config, query: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parse the model's typed output into variants, dropping chat-template leakage and (for lex/vec)
-/// lines that share no token with the query — qmd's anti-drift guard. HyDE passages are exempt.
+// A lex or vec line that shares no word with the query is drift; a hyde passage is exempt.
 fn parse_variants(raw: &str, query: &str) -> Vec<Variant> {
     let q_tokens = tokenize_lower(query);
     let mut out = Vec::new();
@@ -323,12 +301,11 @@ mod tests {
 
     #[test]
     fn anti_drift_drops_unrelated_lex_but_keeps_hyde() {
-        // lex line shares no token with the query → dropped; hyde is exempt.
         let raw = "lex: completely unrelated terms\nhyde: an unrelated passage\nvec: about rust ownership";
         let v = parse_variants(raw, "rust ownership");
         assert!(v.iter().any(|x| x.kind == Kind::Vec));
-        assert!(v.iter().any(|x| x.kind == Kind::Hyde)); // exempt from anti-drift
-        assert!(!v.iter().any(|x| x.kind == Kind::Lex)); // dropped (no shared token)
+        assert!(v.iter().any(|x| x.kind == Kind::Hyde));
+        assert!(!v.iter().any(|x| x.kind == Kind::Lex));
     }
 
     #[test]
@@ -342,8 +319,6 @@ mod tests {
 
     #[test]
     fn expansion_cache_key_is_deterministic_and_query_sensitive() {
-        // Same query → same key (so a repeat hits the cache, Fix C); different query → different key
-        // (so distinct queries never collide). 64 hex chars = sha256.
         let a = expansion_cache_key("vice");
         assert_eq!(a, expansion_cache_key("vice"));
         assert_ne!(a, expansion_cache_key("vice president"));
@@ -352,8 +327,6 @@ mod tests {
 
     #[test]
     fn variant_round_trips_through_json() {
-        // The cache stores `Vec<Variant>` as JSON; a faithful round-trip keeps cache-hit ranking
-        // identical to a fresh expansion.
         let v = vec![
             Variant {
                 kind: Kind::Lex,

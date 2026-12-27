@@ -1,5 +1,3 @@
-//! Small shared helpers.
-
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::io::{self, Read as _};
@@ -43,13 +41,10 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Lowercase hex of the SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// Stable corpus identity over sorted `(vault-relative path, note-content hash)` pairs. Shared by
-/// `vagus eval` and explicit tick provenance so both name an identical index generation.
 pub fn corpus_fingerprint(files: &HashMap<String, (f64, String)>) -> String {
     let mut rows: Vec<(&String, &String)> =
         files.iter().map(|(path, (_, hash))| (path, hash)).collect();
@@ -64,8 +59,7 @@ pub fn corpus_fingerprint(files: &HashMap<String, (f64, String)>) -> String {
     sha256_hex(&bytes)
 }
 
-/// SHA-256 of the running executable, cached process-wide. Provenance must distinguish two
-/// unreleased builds that share the same semantic version but implement different ranking code.
+// Two unreleased builds can share a version and rank differently.
 pub fn executable_fingerprint() -> Result<String, FingerprintError> {
     static HASH: OnceLock<String> = OnceLock::new();
     if let Some(hash) = HASH.get() {
@@ -89,7 +83,6 @@ pub fn executable_fingerprint() -> Result<String, FingerprintError> {
     Ok(HASH.get_or_init(|| hex(&digest)).clone())
 }
 
-/// Seconds since the Unix epoch (for `indexed_at`).
 pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -106,18 +99,14 @@ const YEAR_SECS: i64 = 365 * DAY_SECS;
 const DURATION_HELP: &str =
     "use NUMBER plus s, min, h, d, w, m, or y (m=30 days, y=365 days), or a bare number of days";
 
-/// Parse the shared `--since` duration grammar into seconds.
-///
-/// `m` deliberately means a 30-day month (not minutes) and `y` means 365 days; minutes remain
-/// available as `min`. Units are case-insensitive, and a bare integer means days (`7` == `7d`).
+// `m` is a 30-day month; minutes are `min`.
 pub fn parse_duration(input: &str) -> Result<i64, DurationError> {
     let spec = input.trim();
     if spec.is_empty() {
         return Err(DurationError::Empty);
     }
 
-    // Split only on ASCII digits. Besides rejecting signs, decimals, and embedded whitespace, this
-    // avoids byte-slicing at an invalid boundary when a malformed operand ends in Unicode.
+    // Split on ASCII digits, so that a malformed operand can't be cut inside a character.
     let unit_start = spec
         .char_indices()
         .find_map(|(index, c)| (!c.is_ascii_digit()).then_some(index))
@@ -152,8 +141,6 @@ pub fn parse_duration(input: &str) -> Result<i64, DurationError> {
         })
 }
 
-/// A validated relative duration accepted by every applicable `--since` flag. Parsing this type in
-/// clap keeps validation and unit semantics identical across reindexing, search, and inbox listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SinceDuration {
     spec: String,
@@ -166,7 +153,7 @@ impl SinceDuration {
         self.seconds
     }
 
-    /// Compute `now - duration`. Saturation makes a huge valid duration mean "from the beginning".
+    // Saturates: a huge duration means from the beginning.
     pub fn cutoff(&self) -> i64 {
         now_unix().saturating_sub(self.seconds)
     }
@@ -196,9 +183,7 @@ impl Display for SinceDuration {
     }
 }
 
-/// Note-level creation timestamp shared by indexing and filesystem-backed listings. Valid Vagus
-/// frontmatter uses local `%Y-%m-%dT%H:%M`; absent/unparseable values fall back to filesystem mtime
-/// so frontmatter-free notes remain `--since`-filterable (ADR 0017/G3).
+// Falls back to the mtime, so that notes without frontmatter still filter by date.
 pub fn note_created_at_secs(created: Option<&str>, mtime: f64) -> i64 {
     if let Some(raw) = created
         && let Ok(naive) = NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%dT%H:%M")
@@ -220,7 +205,6 @@ mod duration_tests {
         assert_eq!(parse_duration("3m").unwrap(), 3 * MONTH_SECS);
         assert_eq!(parse_duration("1y").unwrap(), YEAR_SECS);
 
-        // Preserve the useful smaller/week units without keeping the old ambiguous `m=minutes`.
         assert_eq!(parse_duration("90s").unwrap(), 90);
         assert_eq!(parse_duration("30min").unwrap(), 30 * MINUTE_SECS);
         assert_eq!(parse_duration("2w").unwrap(), 2 * WEEK_SECS);
@@ -259,14 +243,8 @@ mod duration_tests {
     }
 }
 
-/// Stable `u64` key for the usearch vector index, derived from a chunk id (ADR 0019).
-///
-/// `chunk_id` is the lowercase hex SHA-256 of `path + '#' + ord` (see `chunk.rs` / [`sha256_hex`]),
-/// so the first 16 hex chars are a uniform 64-bit prefix. Deriving the key this way means it is
-/// recomputable from any id we already hold — including the *old* ids returned on a delete/replace —
-/// so vector removals (guardrail G5) need no extra lookup. Collision probability over <1M keys is
-/// ~1.4e-8 (birthday bound n²/2⁶⁵), negligible at vagus scale. The reverse `key -> id` map used at
-/// search time lives in the indexed `chunks.vec_key` column.
+// The id is a SHA-256, so its first 16 digits are uniform, and a deletion can derive the key from
+// an id it already holds.
 pub fn key_for(chunk_id: &str) -> u64 {
     debug_assert!(
         chunk_id.len() >= 16,
@@ -276,7 +254,6 @@ pub fn key_for(chunk_id: &str) -> u64 {
     u64::from_str_radix(prefix, 16).unwrap_or(0)
 }
 
-/// Unique per-test scratch dir under the OS temp dir, removed on drop (no `tempfile` dep).
 #[cfg(test)]
 pub mod testdir {
     use std::path::{Path, PathBuf};

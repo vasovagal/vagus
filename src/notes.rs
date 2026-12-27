@@ -1,8 +1,3 @@
-//! Capture (`add-note`), inbox listing, and assisted filing (`file`).
-//!
-//! Filing is the explicit, user-approved Organize step (ADR 0005), so writing/enriching frontmatter
-//! here is allowed — distinct from G3 (never auto-edit a note during capture/index).
-
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -136,13 +131,10 @@ pub struct FileArgs {
     pub stats: bool,
 }
 
-/// Child-process compatibility channel for integrations that need producer-owned frontmatter. A current
-/// Vagus consumes it; older binaries harmlessly ignore it, unlike an unknown command-line flag.
+// An environment variable because an older vagus ignores it, unlike an unknown flag.
 const ADD_NOTE_FRONTMATTER_ENV: &str = "VAGUS_ADD_NOTE_FRONTMATTER_JSON";
-/// Keep one integration from turning the small note header into an unbounded transport.
 const MAX_EXTRA_FRONTMATTER_BYTES: usize = 64 * 1024;
 
-/// Map a PARA keyword (for `add-note --para`) to its folder.
 fn para_folder(para: &str) -> Result<&'static str> {
     Ok(match para.to_ascii_lowercase().as_str() {
         "inbox" => "00-Inbox",
@@ -154,7 +146,6 @@ fn para_folder(para: &str) -> Result<&'static str> {
     })
 }
 
-/// Map a destination folder (for `file --to`) back to a `para:` frontmatter value.
 fn folder_para(to: &str) -> &'static str {
     match to.split('/').next().unwrap_or("") {
         "10-Projects" => "project",
@@ -182,7 +173,6 @@ fn slugify(title: &str) -> String {
     if s.is_empty() { "note".into() } else { s }
 }
 
-/// Resolve a user-supplied path (absolute or vault-relative) to an absolute path.
 fn resolve(cfg: &Config, path: &str) -> PathBuf {
     let p = PathBuf::from(path);
     if p.is_absolute() {
@@ -192,11 +182,7 @@ fn resolve(cfg: &Config, path: &str) -> PathBuf {
     }
 }
 
-/// Vault-relative form of `p` — the canonical tick/index key. A lexical strip first (the common
-/// spelling), then a canonicalized retry so alias spellings of absolute paths (the vault symlink's
-/// real iCloud target, `/tmp` -> `/private/tmp`) key identically instead of stranding ticks
-/// (ADR 0021/G25). Canonicalizes the parent + re-attaches the filename because the file itself may
-/// already be gone (re-keying runs after the move).
+// The parent is canonicalized, not the file, because the file may already have moved.
 pub(crate) fn vault_rel(cfg: &Config, p: &Path) -> String {
     if let Ok(rel) = p.strip_prefix(&cfg.vault) {
         return rel.to_string_lossy().to_string();
@@ -212,7 +198,6 @@ pub(crate) fn vault_rel(cfg: &Config, p: &Path) -> String {
     p.to_string_lossy().to_string()
 }
 
-/// First `# heading` or, failing that, the filename stem.
 fn note_title(p: &Path) -> String {
     if let Ok(text) = fs::read_to_string(p) {
         for line in text.lines() {
@@ -226,14 +211,12 @@ fn note_title(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Body text minus a leading YAML frontmatter block (for use as a `--suggest` query).
 fn note_text(p: &Path) -> String {
     let content = fs::read_to_string(p).unwrap_or_default();
     let body = strip_frontmatter(&content).1;
     body.chars().take(800).collect()
 }
 
-/// Split a leading `---`…`---` frontmatter block. Returns (frontmatter_lines, body).
 fn strip_frontmatter(content: &str) -> (Vec<String>, String) {
     let mut lines = content.lines();
     if lines.next() == Some("---") {
@@ -245,7 +228,6 @@ fn strip_frontmatter(content: &str) -> (Vec<String>, String) {
             }
             fm.push(line.to_string());
         }
-        // No closing delimiter: treat the whole thing as body.
     }
     (Vec::new(), content.to_string())
 }
@@ -262,11 +244,8 @@ fn upsert(lines: &mut Vec<String>, key: &str, val: &str) {
     }
 }
 
-// --- add-note ---------------------------------------------------------------
-
-/// Render an optional JSON object as frontmatter lines. Each value stays JSON-encoded: JSON scalars,
-/// arrays, and objects are valid YAML flow values, while quoting/escaping prevents a producer value from
-/// injecting another YAML line. The top-level key grammar is deliberately smaller than YAML's.
+// JSON values are valid YAML flow values, and their quoting stops a producer from injecting another
+// YAML line.
 fn render_extra_frontmatter(json: Option<&str>) -> Result<String> {
     let Some(json) = json.map(str::trim).filter(|json| !json.is_empty()) else {
         return Ok(String::new());
@@ -300,8 +279,7 @@ fn render_extra_frontmatter(json: Option<&str>) -> Result<String> {
 
 pub fn add_note(cfg: &Config, args: &AddNoteArgs) -> Result<()> {
     let title = &args.title;
-    // CLI input wins over the compatibility environment. Validate before creating a directory or note, so
-    // malformed producer metadata has no filesystem side effect.
+    // Validated before anything is created.
     let env_frontmatter = if args.frontmatter_json.is_none() {
         std::env::var(ADD_NOTE_FRONTMATTER_ENV).ok()
     } else {
@@ -320,7 +298,6 @@ pub fn add_note(cfg: &Config, args: &AddNoteArgs) -> Result<()> {
     let filename = format!("{}-{}.md", now.format("%Y%m%d-%H%M%S"), slugify(title));
     let path = dir.join(&filename);
 
-    // Body from stdin when piped (e.g. the vagus-create-note skill's heredoc).
     let piped = !std::io::stdin().is_terminal();
     let mut body = String::new();
     if piped {
@@ -339,8 +316,6 @@ pub fn add_note(cfg: &Config, args: &AddNoteArgs) -> Result<()> {
     let content = format!("{fm}# {title}\n\n{}\n", body.trim());
     fs::write(&path, content).map_err(at("writing", &path))?;
 
-    // Open the editor: with --edit, or by default in an interactive session — so `vagus add-note X`
-    // drops you straight into the note. Suppressed by --print-path, a piped body, or --no-edit.
     let interactive = !piped && std::io::stdout().is_terminal();
     let mut opened = false;
     if !args.print_path && !args.no_edit && (args.edit || interactive) {
@@ -355,7 +330,7 @@ pub fn add_note(cfg: &Config, args: &AddNoteArgs) -> Result<()> {
         }
     }
 
-    index::run(cfg, index::IndexMode::AutoRefresh)?; // index after edit: new content is searchable
+    index::run(cfg, index::IndexMode::AutoRefresh)?;
 
     if args.print_path {
         println!("{}", path.display());
@@ -367,7 +342,6 @@ pub fn add_note(cfg: &Config, args: &AddNoteArgs) -> Result<()> {
     Ok(())
 }
 
-/// Open `path` in `$VISUAL`/`$EDITOR` and wait for it to close. Returns `Ok(false)` if neither is set.
 fn open_editor(path: &Path) -> Result<bool> {
     let editor = std::env::var("VISUAL")
         .ok()
@@ -380,7 +354,6 @@ fn open_editor(path: &Path) -> Result<bool> {
     let Some(editor) = editor else {
         return Ok(false);
     };
-    // Split so "zed --wait" / "code --wait" / "vim" all work; append the note path.
     let mut parts = editor.split_whitespace();
     let prog = parts.next().unwrap_or("vi");
     let status = std::process::Command::new(prog)
@@ -396,8 +369,6 @@ fn open_editor(path: &Path) -> Result<bool> {
     }
     Ok(true)
 }
-
-// --- inbox ------------------------------------------------------------------
 
 fn inbox_items(cfg: &Config, since: Option<i64>) -> Result<Vec<(String, String)>> {
     let dir = cfg.vault.join("00-Inbox");
@@ -449,8 +420,6 @@ pub fn inbox(cfg: &Config, json: bool, since: Option<i64>) -> Result<()> {
     Ok(())
 }
 
-// --- file (assisted filing) -------------------------------------------------
-
 pub fn file(cfg: &Config, args: &FileArgs) -> Result<()> {
     let path = &args.path;
     let src = resolve(cfg, path);
@@ -458,7 +427,6 @@ pub fn file(cfg: &Config, args: &FileArgs) -> Result<()> {
         return Err(Error::NoteNotFound(src));
     }
 
-    // --thought-process implies a suggestion (it explains how one is computed).
     if args.suggest || args.thought_process {
         return suggest_dest(cfg, &src, args);
     }
@@ -480,7 +448,6 @@ pub fn file(cfg: &Config, args: &FileArgs) -> Result<()> {
 
     rekey_ticks(cfg, &src, &dest);
 
-    // reconcile: old path removed, new path indexed. Capture per-step index timings only when asked.
     let mut idx = args.stats.then(index::IndexTimings::default);
     index::run_timed(cfg, index::IndexMode::AutoRefresh, idx.as_mut())?;
 
@@ -489,8 +456,6 @@ pub fn file(cfg: &Config, args: &FileArgs) -> Result<()> {
     if let Some(idx) = idx {
         let total_ms = elapsed_ms(total_start);
         if args.json {
-            // Stable shape (G13): emitted only on the `--stats --json` path; the default and
-            // `--suggest --json` outputs are untouched.
             let out = serde_json::json!({
                 "filed": path,
                 "dest": dest_rel,
@@ -531,14 +496,11 @@ pub fn file(cfg: &Config, args: &FileArgs) -> Result<()> {
     Ok(())
 }
 
-/// Milliseconds since `start`, as `f64`.
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
-/// Re-key local usage counters and provenance paths (ADR 0021/G25) so user data follows the note. Fail-soft: the
-/// file has already moved, so a re-key failure warns on stderr and never fails the filing (`doctor`
-/// surfaces any resulting orphans).
+// The file has already moved, so a failure here only warns.
 fn rekey_ticks(cfg: &Config, src: &Path, dest: &Path) {
     let src_rel = vault_rel(cfg, src);
     let dest_rel = vault_rel(cfg, dest);
@@ -548,7 +510,6 @@ fn rekey_ticks(cfg: &Config, src: &Path, dest: &Path) {
     }
 }
 
-/// Set/insert `status: active`, `para: <bucket>`, `modified: <now>` while preserving other fields.
 fn enrich_frontmatter(src: &Path, to: &str) -> Result<()> {
     let content = fs::read_to_string(src)?;
     let (mut fm, body) = strip_frontmatter(&content);
@@ -564,9 +525,6 @@ fn enrich_frontmatter(src: &Path, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// Suggest PARA destinations: folders of similar existing notes (hybrid search) first, then the
-/// vault's existing PARA folders, with a bucket-list fallback so the answer is never empty.
-/// `explain` (--thought-process) prints the inputs: query text, search hits, and folder derivation.
 fn suggest_dest(cfg: &Config, src: &Path, args: &FileArgs) -> Result<()> {
     let json = args.json;
     let self_rel = vault_rel(cfg, src);
@@ -575,7 +533,7 @@ fn suggest_dest(cfg: &Config, src: &Path, args: &FileArgs) -> Result<()> {
     let hits = match search::query(
         cfg,
         &Query {
-            chunks: true, // chunk-level: filing folds folders itself, unchanged by note dedup (ADR 0020)
+            chunks: true, // filing folds folders itself
             ..Query::new(&query_text, Mode::Hybrid, 12, &scope)
         },
     ) {
@@ -586,7 +544,6 @@ fn suggest_dest(cfg: &Config, src: &Path, args: &FileArgs) -> Result<()> {
         }
     };
 
-    // Folders of similar notes (scored), then existing PARA folders not already covered (score 0).
     let mut similar: Vec<(String, f32)> = Vec::new();
     for h in &hits {
         if h.path == self_rel {
@@ -609,7 +566,7 @@ fn suggest_dest(cfg: &Config, src: &Path, args: &FileArgs) -> Result<()> {
 
     if args.thought_process {
         let trace = render_trace(&self_rel, &query_text, &hits, &similar, &existing);
-        // Keep stdout machine-clean under --json; otherwise show it inline.
+        // stdout stays machine-readable under --json.
         if json {
             eprint!("{trace}");
         } else {
@@ -662,8 +619,6 @@ fn suggest_dest(cfg: &Config, src: &Path, args: &FileArgs) -> Result<()> {
     Ok(())
 }
 
-/// Human-readable "thought process" for `--thought-process`: the query text, the hybrid-search hits,
-/// and how those became folder suggestions.
 fn render_trace(
     self_rel: &str,
     query_text: &str,
@@ -741,8 +696,6 @@ fn parent_folder(rel: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Existing PARA destinations in the vault: each bucket's immediate subfolders, or the bucket root
-/// itself when it has none yet.
 fn existing_para_folders(cfg: &Config) -> Vec<String> {
     let mut out = Vec::new();
     for bucket in ["10-Projects", "20-Areas", "30-Resources", "40-Archive"] {
@@ -795,7 +748,6 @@ mod tests {
         .unwrap();
         fs::write(inbox.join("bare.md"), "# Bare\n").unwrap();
 
-        // The bare note falls back to its current filesystem mtime (before this 2033 cutoff).
         let items = inbox_items(&cfg, Some(2_000_000_000)).unwrap();
         assert_eq!(items, [("00-Inbox/recent.md".into(), "Recent".into())]);
     }
@@ -854,9 +806,6 @@ mod tests {
         assert_eq!(render_extra_frontmatter(Some("{}")).unwrap(), "");
     }
 
-    // Alias spellings of absolute paths (vault symlink's real target, /tmp -> /private/tmp) must
-    // key identically to the plain spelling — both when cfg.vault is the symlink (the ~/brain
-    // layout) and when the input path goes through one.
     #[cfg(unix)]
     #[test]
     fn vault_rel_resolves_alias_spellings() {
@@ -872,33 +821,26 @@ mod tests {
             cache_dir: dir.path().join("cache"),
         };
 
-        // Path spelled through the alias; vault configured as the real dir.
         let cfg = mk(&vault);
         assert_eq!(
             vault_rel(&cfg, &alias.join("20-Areas/foo.md")),
             "20-Areas/foo.md"
         );
-        // Vault configured as the symlink (~/brain), path spelled via the real target.
         let cfg = mk(&alias);
         assert_eq!(
             vault_rel(&cfg, &vault.join("20-Areas/foo.md")),
             "20-Areas/foo.md"
         );
-        // The file itself may already be gone (re-key runs after the move) — parent still resolves.
         assert_eq!(
             vault_rel(&cfg, &vault.join("20-Areas/gone.md")),
             "20-Areas/gone.md"
         );
-        // Relative inputs are untouched.
         assert_eq!(
             vault_rel(&cfg, Path::new("20-Areas/foo.md")),
             "20-Areas/foo.md"
         );
     }
 
-    // `vagus file` move re-keys ticks to the destination path (ADR 0021/G25). Exercises
-    // `rekey_ticks` directly — the full `file()` path needs the embedder, which the merge-logic
-    // db tests (`tick_rename_merges_counts`) plus this cover without it.
     #[test]
     fn file_move_rekeys_ticks() {
         let dir = TempDir::new("rekey");

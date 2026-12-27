@@ -1,11 +1,3 @@
-//! Search entry point: BM25 (lexical), vector (semantic), and hybrid (RRF k=60).
-//!
-//! Default human output shows a 0–100 score **relative to the top hit** — the raw RRF scalar is
-//! rank-based and tiny (≤ 2/(k+1) ≈ 0.033), so printing it directly is misleading. Explicit
-//! `--relevance` instead shows the ADR 0026 bounded-cosine heuristic. Default `--json` keeps a stable
-//! shape for the bundled agent skill and carries the raw fused `score` plus per-retriever components;
-//! relevance fields are opt-in.
-
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::num::{ParseFloatError, ParseIntError};
@@ -263,23 +255,18 @@ pub struct Answer {
     meta: QueryMeta,
 }
 
-/// RRF constant (guardrail G8).
 const RRF_K: f32 = 60.0;
-/// Stable eval provenance for the default fusion policy (ADRs 0003/0025). A future opt-in
-/// experiment must report a different policy id without changing this default silently.
+// An experiment must report another id.
 pub const FUSION_POLICY: &str = "rrf_k60";
 
 fn fusion_supports_adaptive_tidy(policy: &str) -> bool {
     policy == "rrf_k60"
 }
 
-// Adaptive context-tidiness gate (ADR 0023/G9d). The cutoff is deliberately conservative: a score
-// cliff must leave a real head and tail, exceed a fixed 10% prominence floor, and be a 3-sigma robust
-// outlier relative to this result list's other adjacent log gaps. It only drops a suffix; RRF itself
-// and every survivor's order/score remain untouched.
+// Deliberately conservative: a cliff must leave a real head and tail and stand out from this list's
+// other gaps.
 const TIDY_MIN_SIDE: usize = 3;
-/// Never let the adaptive suffix drop hide a top-N champion from either source list. This protects a
-/// strong exact-term hit when ANN misses its vector (and vice versa) without weighting either list.
+// Protects a strong hit that only one retriever found.
 const TIDY_PROTECTED_CHANNEL_RANK: usize = 3;
 const TIDY_MIN_LOG_DROP: f64 = 0.105_360_515_657_826_3; // ln(10/9): at least a 10% score ratio gap
 const TIDY_MAD_SCALE: f64 = 1.4826; // normal-consistent median absolute deviation
@@ -295,9 +282,7 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
-/// Length of the high-signal RRF prefix to retain. Invalid/short/smooth inputs fail open by returning
-/// `scores.len()`. `protected_through` is the one-based position of the last top-channel champion; a
-/// score knee before it also fails open. Scale-invariant because adjacent log ratios are compared.
+// Invalid, short or smooth input keeps everything.
 fn tidy_rrf_prefix_len(scores: &[f32], protected_through: usize) -> usize {
     let n = scores.len();
     if n < TIDY_MIN_SIDE * 2 {
@@ -323,7 +308,7 @@ fn tidy_rrf_prefix_len(scores: &[f32], protected_through: usize) -> usize {
     let mad = median(&mut deviations);
     let threshold = TIDY_MIN_LOG_DROP.max(center + TIDY_OUTLIER_SIGMA * TIDY_MAD_SCALE * mad);
 
-    // Largest eligible cliff wins; latest wins an exact tie, preserving more recall.
+    // On a tie the later cliff wins, which keeps more.
     let mut best: Option<(usize, f64)> = None;
     for (i, &gap) in gaps.iter().enumerate() {
         let keep = i + 1;
@@ -340,22 +325,13 @@ fn tidy_rrf_prefix_len(scores: &[f32], protected_through: usize) -> usize {
     }
 }
 
-/// Minimum candidate pool the cross-encoder reranks (the deeper fused set, before truncating to the
-/// requested `limit`). Scales with `limit` but never drops below this.
 pub(crate) const RERANK_POOL_MIN: usize = 30;
 
-/// Cap on how many top RRF-ordered candidates the cross-encoder actually *scores*, as a multiple of
-/// `limit` (floored at 16). The forward pass dominates `--rerank` wall time, and note-dedup/truncate
-/// keep only `limit` notes, so scoring the whole `pool` is wasteful. Retrieval/filter/dedup still run
-/// at full `pool` depth; only the reranked prefix is capped — lower-ranked hits keep their RRF order
-/// after it (ADR 0015).
+// The forward pass dominates `--rerank`, and only `limit` notes survive.
 const RERANK_CAP_PER_LIMIT: usize = 2;
 
-/// How many top RRF candidates the cross-encoder actually scores, clamped to the pool. Normally
-/// `(limit*RERANK_CAP_PER_LIMIT).max(16)`; when a `--min-score` floor is active it lifts to the whole
-/// pool. The floor is relative-to-top and the reranked head carries sigmoid scores (~0–1) while an
-/// un-scored tail keeps raw RRF scores (~0.01) — comparing the two would floor the whole tail out and
-/// silently drop tail-filled slots the full-pool rerank would have kept, so a floor disables the cap.
+// With a score floor the whole pool is scored: raw RRF scores in the tail would all fall below
+// sigmoid scores in the head.
 pub(crate) fn rerank_cap(limit: usize, pool_len: usize, score_floor: bool) -> usize {
     if score_floor {
         pool_len
@@ -364,11 +340,6 @@ pub(crate) fn rerank_cap(limit: usize, pool_len: usize, score_floor: bool) -> us
     }
 }
 
-/// Per-stage wall-clock timings (ms) for an advanced retrieval run, printed to stderr by `--timings`.
-/// A diagnostic + regression guard (mirrors `IndexTimings`); it never touches stdout or the `--json`
-/// Hit shape (G9a). A field stays 0.0 for any stage the chosen mode/path didn't run, and `print`
-/// elides zero rows. Crucially this separates each model's **load** from its **compute** — the load
-/// rows fall to ~0 once Fix B prewarms them off the critical path.
 #[derive(Default)]
 struct SmartTimings {
     rewrite_load_ms: f64,
@@ -402,7 +373,6 @@ impl SmartTimings {
     }
 }
 
-/// Milliseconds elapsed since `t`, as `f64` (mirrors `index::elapsed_ms`).
 fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
@@ -438,59 +408,37 @@ pub struct Hit {
     pub chunk_id: String,
     pub path: String,
     pub heading: String,
-    /// Primary ranking score for the chosen mode (RRF for hybrid, cosine for vec, BM25 for bm25).
-    /// When `--rerank` is on, this is the cross-encoder score (sigmoid of the raw logit).
     pub score: f32,
-    /// Optional bounded semantic relevance: finite EmbeddingGemma cosine clamped to `[0,1]`.
-    /// This is a heuristic signal, not a probability, and never affects ranking (ADR 0026/G9e).
-    /// Search clears it unless `--relevance`/`--min-relevance` is explicit, preserving default JSON.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relevance: Option<f32>,
-    /// Names the exact heuristic when relevance reporting is explicit, including for unknown hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relevance_policy: Option<&'static str>,
-    /// RRF fused score (hybrid mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rrf: Option<f32>,
-    /// Cosine similarity from the vector retriever, when computed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cosine: Option<f32>,
-    /// Tantivy BM25 score from the lexical retriever, when computed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bm25: Option<f32>,
-    /// Internal source-list ranks used only by the adaptive recall guard (ADR 0023). Never serialized:
-    /// exposing them would expand the stable Hit contract for implementation-only metadata.
+    // Never serialized: this would widen the stable JSON shape.
     #[serde(skip)]
     bm25_rank: Option<usize>,
     #[serde(skip)]
     cosine_rank: Option<usize>,
-    /// Internal rank before/after the capped cross-encoder. Serialized only inside the explicit
-    /// `--tick-provenance` wrapper, never in the stable default Hit array (ADR 0021/G9a).
+    // Serialized only under `--tick-provenance`.
     #[serde(skip)]
     fusion_rank: Option<usize>,
     #[serde(skip)]
     rerank_rank: Option<usize>,
-    /// Raw cross-encoder rerank logit, when `--rerank` reordered this hit (ordering signal only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerank: Option<f32>,
     pub snippet: String,
-    /// Full chunk body, only when `--full` is requested (skill path); omitted otherwise so the
-    /// default `--json` shape stays byte-identical (G9a).
+    // Left out unless asked for, so that the default JSON stays byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    /// Note `created` as unix secs (frontmatter, or file-mtime fallback — G3). Additive optional
-    /// field (ADR 0017): `skip_serializing_if = None` so the default `--json` Hit shape stays
-    /// byte-identical for pre-v4 rows / callers that don't filter (G9a/G13).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<i64>,
-    /// Note `source` frontmatter. Additive optional field (ADR 0017); omitted from `--json` when
-    /// absent (G9a/G13).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Additional ranked chunks from the same note folded into this hit by note-level dedup —
-    /// the default mode, where `--limit` counts distinct notes (ADR 0020). Additive optional field:
-    /// never set under `--chunks` (and omitted when zero), so chunk-mode `--json` stays
-    /// byte-identical (G9a/G13).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub siblings: Option<usize>,
 }
@@ -506,7 +454,6 @@ fn source_champion_through(hits: &[Hit]) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-/// Ranked id + component scores, before joining SQLite for the display fields.
 struct Scored {
     id: String,
     score: f32,
@@ -518,14 +465,10 @@ struct Scored {
     fusion_rank: Option<usize>,
 }
 
-/// Candidate-stage counts needed to make explicit presentation provenance truthful even when every
-/// candidate is later filtered or scope-elided.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct QueryMeta {
-    /// Requested depth for each BM25/cosine source and for the post-RRF fused list.
     pub source_limit: usize,
     pub fusion_limit: usize,
-    /// Actual hydrated fused pool and actually scored prefix.
     pub candidate_pool: usize,
     pub rerank_cap: usize,
 }
@@ -544,8 +487,7 @@ struct ProvenanceIndexSnapshot {
 
 fn provenance_index_snapshot(cfg: &Config) -> Result<ProvenanceIndexSnapshot> {
     let db = Db::open(&cfg.db_path())?;
-    // One read transaction prevents a concurrent index writer from mixing file hashes, counts, and
-    // identity rows inside either side of the before/after comparison.
+    // One read transaction, so that a concurrent index run can't mix generations.
     let tx = db.conn.unchecked_transaction()?;
     let files = db.existing_files()?;
     let snapshot = ProvenanceIndexSnapshot {
@@ -653,8 +595,7 @@ fn emit_tick_provenance(
         wrapped.push(ProvenanceHit { hit, provenance });
     }
     let response = ProvenanceResponse { run, hits: wrapped };
-    // This payload enters the agent context on every tier-2 search. Keep the explicit wrapper compact;
-    // ordinary/default JSON formatting remains byte-identical.
+    // Compact because an agent reads this on every search.
     println!("{}", serde_json::to_string(&response)?);
     Ok(())
 }
@@ -669,16 +610,12 @@ fn snippet(body: &str, n: usize) -> String {
     }
 }
 
-/// Relevance of a hit relative to the top hit, as a 0–100 integer. The raw RRF/cosine scalar isn't
-/// human-meaningful, and it's also the basis for the `--min-score` floor. Shared by `emit` and `run`.
 fn rel(score: f32, top: f32) -> i32 {
     (100.0 * score / top.max(f32::EPSILON))
         .round()
         .clamp(0.0, 100.0) as i32
 }
 
-/// Human percentage under explicit `--relevance`: a cosine-backed hit uses its bounded value;
-/// a hit without original-query cosine falls back to relative-to-top and is marked by the caller.
 fn relevance_pct(hit: &Hit, top: f32) -> (i32, bool) {
     match hit.relevance {
         Some(value) => ((100.0 * value).round().clamp(0.0, 100.0) as i32, true),
@@ -686,15 +623,12 @@ fn relevance_pct(hit: &Hit, top: f32) -> (i32, bool) {
     }
 }
 
-/// A positive explicit floor cannot be bypassed by a BM25-only/unjudged hit. Floor zero is the
-/// no-op boundary and retains it; every computed value is finite and bounded by `relevance`.
+// A hit with no cosine passes only a floor of zero.
 fn passes_min_relevance(hit: &Hit, floor: f32) -> bool {
     hit.relevance.is_some_and(|value| value >= floor) || floor == 0.0
 }
 
-/// Resolve a ranked `(vec_key, cosine)` list from a [`crate::vector::VectorIndex`] back to
-/// `(chunk_id, cosine)`, preserving rank order and dropping any key with no surviving chunk row
-/// (ADR 0019). usearch returns u64 keys; the reverse map lives in the indexed `chunks.vec_key` column.
+// Drops a key whose chunk is gone.
 fn vec_topk(
     vindex: &dyn VectorIndex,
     db: &Db,
@@ -710,9 +644,6 @@ fn vec_topk(
         .collect())
 }
 
-/// Semantic top-k: embed the query, then rank via the vector index — usearch HNSW, or the exact
-/// brute-force backend when `exact`, on a small corpus, or before the sidecar exists (ADR 0019).
-/// Returns (chunk_id, cosine) in rank order.
 fn vec_search(
     cfg: &Config,
     db: &Db,
@@ -721,12 +652,11 @@ fn vec_search(
     exact: bool,
 ) -> Result<Vec<(String, f32)>> {
     let mut emb = Embedder::new(&cfg.cache_dir)?;
-    let qv = emb.embed_query(query)?; // normalized
+    let qv = emb.embed_query(query)?;
     let vindex = vector::open_for_search(cfg, db, exact)?;
     vec_topk(vindex.as_ref(), db, &qv, limit)
 }
 
-/// Reciprocal Rank Fusion over several ranked id-lists (1-based rank). Returns (id, fused_score).
 fn rrf(lists: &[Vec<String>], limit: usize) -> Vec<(String, f32)> {
     let mut score: HashMap<String, f32> = HashMap::new();
     for list in lists {
@@ -735,16 +665,12 @@ fn rrf(lists: &[Vec<String>], limit: usize) -> Vec<(String, f32)> {
         }
     }
     let mut fused: Vec<(String, f32)> = score.into_iter().collect();
-    // HashMap iteration is randomized. Equal RRF sums are common for mirrored rank pairs, so use the
-    // opaque stable chunk id as a modality-neutral final tie-break instead of leaking process entropy
-    // into note selection and full-body context. Scores/formula remain exactly G8 RRF k=60.
+    // Equal sums are common and HashMap order is random, so the chunk id breaks ties.
     fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     fused.truncate(limit);
     fused
 }
 
-/// Resolve ranked `Scored` into displayable hits (joining SQLite for path/heading/body). `keep_body`
-/// retains the full chunk body on the hit (for `--full` output and for cross-encoder reranking).
 fn hydrate(db: &Db, ranked: Vec<Scored>, keep_body: bool) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
     for s in ranked {
@@ -754,8 +680,6 @@ fn hydrate(db: &Db, ranked: Vec<Scored>, keep_body: bool) -> Result<Vec<Hit>> {
             body,
         }) = db.chunk_row(&s.id)?
         {
-            // Note-level filter fields (`created`/`source`) live in a sibling read so the hot display
-            // join stays unchanged; absent rows (pre-v4) default to None (ADR 0017).
             let (created, source) = db.chunk_filter_fields(&s.id)?.unwrap_or((None, None));
             let snippet = snippet(&body, 200);
             hits.push(Hit {
@@ -784,10 +708,6 @@ fn hydrate(db: &Db, ranked: Vec<Scored>, keep_body: bool) -> Result<Vec<Hit>> {
     Ok(hits)
 }
 
-/// Build exactly the documents scored by the capped reranker prefix. Radius zero is intentionally a
-/// byte-for-byte body clone with no extra DB lookup. An opt-in radius reconstructs only each hit's
-/// adjacent in-note chunks, then delegates exact tokenizer-budget fitting to the loaded reranker
-/// (ADR 0015). Returned Hit bodies/snippets remain the matched center chunk.
 fn rerank_documents(
     db: &Db,
     reranker: &Reranker,
@@ -806,8 +726,7 @@ fn rerank_documents(
         let center_body = hit.body.as_deref().unwrap_or_default();
         let window = db.chunk_window(&hit.path, &hit.chunk_id, reranker.context_radius())?;
         let Some(center_index) = window.iter().position(|chunk| chunk.id == hit.chunk_id) else {
-            // A second process can replace this derived row between hydration and the neighbor read.
-            // Preserve a useful center-only rerank rather than letting optional context erase a hit.
+            // Another process can replace the row between the two reads.
             documents.push(reranker.prepare_context(query, center_body, &[], &[])?);
             continue;
         };
@@ -829,11 +748,6 @@ fn rerank_documents(
     Ok(documents)
 }
 
-/// Reusable: returns ranked hits (used by `run` and by filing `--suggest`). `full` retains the chunk
-/// body on each hit; `rerank` re-scores a deeper candidate pool with the cross-encoder (tier-1),
-/// optionally reading `rerank_context` adjacent chunks without changing the returned Hit;
-/// `chunks` skips note-level dedup, returning raw chunk hits (ADRs 0015/0020). A retained finite
-/// original-query cosine also populates internal `Hit.relevance`; `run` controls opt-in rendering.
 pub fn query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     let Query {
         text: q,
@@ -853,10 +767,7 @@ pub fn query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     let t_total = Instant::now();
     let mut t = SmartTimings::default();
     let db = Db::open(&cfg.db_path())?;
-    // Retrieve a deeper pool when reranking (the cross-encoder needs candidates), when filtering
-    // (the post-rank `--since`/`--source` stage may drop many top hits, so depth lets it still fill
-    // `limit`), or in note mode (dedup compresses chunks → notes — ADR 0020); only `--chunks`
-    // without rerank/filters retrieves exactly `limit` (the pre-0.7 behavior).
+    // Reranking, filters and note dedup all shrink the pool, so it starts deeper.
     let pool = if rerank || since.is_some() || source.is_some() || !chunks {
         (limit * 4).max(RERANK_POOL_MIN)
     } else {
@@ -901,11 +812,9 @@ pub fn query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
             })
             .collect(),
         Mode::Hybrid => {
-            // Pull a deeper candidate set from each retriever, then fuse — keeping each retriever's
-            // raw score so the fused hit can report its cosine + BM25 components.
             let lex = Lex::open(&cfg.tantivy_dir())?;
-            let bm = lex.search(q, source_limit)?; // (id, bm25), BM25 rank order
-            let ve = vec_search(cfg, &db, q, source_limit, exact)?; // (id, cosine), rank order
+            let bm = lex.search(q, source_limit)?;
+            let ve = vec_search(cfg, &db, q, source_limit, exact)?;
             let bm25_of: HashMap<&str, f32> = bm.iter().map(|(id, s)| (id.as_str(), *s)).collect();
             let cos_of: HashMap<&str, f32> = ve.iter().map(|(id, s)| (id.as_str(), *s)).collect();
             let bm_rank_of: HashMap<&str, usize> = bm
@@ -937,7 +846,6 @@ pub fn query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
         }
     };
     t.retrieval_ms = ms_since(t0);
-    // Bodies are needed for `--full` output and (transiently) to feed the cross-encoder.
     let keep_body = full || rerank;
     let t0 = Instant::now();
     let mut hits = hydrate(&db, ranked, keep_body)?;
@@ -945,7 +853,6 @@ pub fn query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     let mut actual_rerank_cap = 0;
     t.fuse_ms = ms_since(t0);
 
-    // Tier-1 rerank: re-score the fused pool against full bodies, then reorder (RRF — G8 — untouched).
     if rerank && !hits.is_empty() {
         let t0 = Instant::now();
         let mut rr = Reranker::new(&cfg.cache_dir, rerank_context)?;
@@ -954,25 +861,19 @@ pub fn query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
         actual_rerank_cap = cap;
         let t0 = Instant::now();
         let docs = rerank_documents(&db, &rr, q, &hits[..cap])?;
-        let order = rr.rerank(q, &docs)?; // (prefix_index, raw_logit), best-first
+        let order = rr.rerank(q, &docs)?;
         hits = apply_rerank_prefix(hits, cap, order);
         t.rerank_ms = ms_since(t0);
     }
 
-    // Post-rank frontmatter filter (ADR 0017): a SEPARATE stage on the already-ranked hits (after
-    // fusion and any rerank reordering), exactly like `apply_scope` — it preserves their order and
-    // leaves `rrf()` pure (G7/G8). Runs BEFORE truncation so a filtered query still fills `limit`
-    // from the deeper pool pulled above.
+    // After ranking, and before truncation so that a filtered query still fills `limit`.
     let mut hits = apply_filters(hits, since, source);
 
-    // Note-level dedup (ADR 0020): one best-chunk hit per note, so the truncation below makes
-    // `--limit` count distinct notes. `--chunks` keeps every ranked chunk.
     if !chunks {
         hits = dedupe_notes(hits);
     }
 
-    // Truncate to the requested limit, then drop any body we only kept transiently for reranking so
-    // the default `--json` shape stays byte-identical (G9a).
+    // A body kept only for reranking would change the default JSON.
     hits.truncate(limit);
     if !full {
         for h in &mut hits {
@@ -996,12 +897,6 @@ pub fn query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     })
 }
 
-/// Post-rank `--since`/`--source` filter (ADR 0017). Mirrors `apply_scope`: prunes already-ranked
-/// hits in order (no backfill, no reordering), keeping `rrf()` pure (G7/G8). A hit is kept iff:
-///   - `since` is None OR its `created` is known and `>= cutoff`, AND
-///   - `source` is None OR the hit's `source` equals the requested value (ASCII case-insensitive).
-///
-/// A hit with a NULL `source` never matches a `--source` request.
 fn apply_filters(hits: Vec<Hit>, since: Option<i64>, source: Option<&str>) -> Vec<Hit> {
     hits.into_iter()
         .filter(|h| match since {
@@ -1018,12 +913,8 @@ fn apply_filters(hits: Vec<Hit>, since: Option<i64>, source: Option<&str>) -> Ve
         .collect()
 }
 
-/// Note-level dedup (ADR 0020): keep each note's best-ranked chunk, fold later same-note chunks
-/// into its `siblings` count. Mirrors `apply_filters`/`apply_scope`: a SEPARATE post-rank stage on
-/// the already-ranked hits — drop-only, order-preserving, `rrf()` pure (G7/G8). Runs after the
-/// frontmatter filters (so a note whose best chunk was filtered is represented by its next
-/// surviving chunk) and before truncation, where `--limit` then counts distinct notes. `--chunks`
-/// skips this stage entirely.
+// Runs after the filters, so that a note whose best chunk was dropped is shown by its next one, and
+// before truncation, so that `--limit` counts notes.
 fn dedupe_notes(hits: Vec<Hit>) -> Vec<Hit> {
     fn best_rank(a: Option<usize>, b: Option<usize>) -> Option<usize> {
         match (a, b) {
@@ -1037,16 +928,12 @@ fn dedupe_notes(hits: Vec<Hit>) -> Vec<Hit> {
     for h in hits {
         match index_of.get(&h.path) {
             Some(&i) => {
-                // The selected chunk remains the note's display/ranking representative (G9c), but a
-                // folded sibling can be the note's top lexical/vector source champion. Preserve each
-                // note's best private source ranks so the later G9d cutoff veto cannot lose that
-                // evidence during dedup. Scores, selected body, and order remain unchanged.
+                // A folded sibling can be the note's best source hit, which the tidy cutoff must
+                // still see.
                 kept[i].siblings = Some(kept[i].siblings.unwrap_or(0) + 1);
                 kept[i].bm25_rank = best_rank(kept[i].bm25_rank, h.bm25_rank);
                 kept[i].cosine_rank = best_rank(kept[i].cosine_rank, h.cosine_rank);
-                // Presentation provenance compares note-level ranks. Fold the note's best original
-                // fusion rank just like source ranks, while rerank_rank remains the selected/scored
-                // representative's actual cross-encoder-prefix rank.
+                // `rerank_rank` stays the shown chunk's own.
                 kept[i].fusion_rank = best_rank(kept[i].fusion_rank, h.fusion_rank);
             }
             None => {
@@ -1058,17 +945,10 @@ fn dedupe_notes(hits: Vec<Hit>) -> Vec<Hit> {
     kept
 }
 
-/// Apply a cross-encoder ordering to the top `cap` hits, leaving the rest in RRF order *after* the
-/// reranked prefix. Caps the reranker's forward-pass workload (~pool → cap) without changing
-/// retrieval/filter/dedup depth: the tail still carries its `pool` candidates for dedup to fill
-/// `limit` from (ADR 0015). `order` is `(prefix_index, raw_logit)` best-first, as `Reranker::rerank`
-/// returns over the passed `hits[..cap]` docs. Split out so the cap invariant is unit-testable
-/// without loading the model. `rrf()` untouched (G8).
+// The tail stays, in RRF order, so that dedup can still fill `limit`.
 fn apply_rerank_prefix(hits: Vec<Hit>, cap: usize, order: Vec<(usize, f32)>) -> Vec<Hit> {
     let cap = cap.min(hits.len());
-    // `order` must be a permutation of `hits[..cap]` (one entry per doc); a short return would drop
-    // those prefix hits silently (they are neither re-emitted nor recovered from the `hits[cap..]`
-    // tail). Fail loudly in debug if a future reranker backend ever drops docs.
+    // A short `order` would silently drop hits.
     debug_assert_eq!(
         order.len(),
         cap,
@@ -1080,18 +960,13 @@ fn apply_rerank_prefix(hits: Vec<Hit>, cap: usize, order: Vec<(usize, f32)>) -> 
         let mut h = hits[idx].clone();
         h.rerank = Some(score);
         h.rerank_rank = Some(rank + 1);
-        h.score = sigmoid(score); // display-/floor-friendly primary score for the rerank mode
+        h.score = sigmoid(score);
         reordered.push(h);
     }
-    // The un-reranked tail keeps its existing RRF order and scores.
     reordered.extend_from_slice(&hits[cap..]);
     reordered
 }
 
-/// Tier-1 "smart" retrieval (ADR 0016, G19): a local model expands the query into typed lex/vec/hyde
-/// variants; each (plus the original, as both BM25 and vector) is retrieved, all lists are RRF-fused
-/// (k=60, unchanged — G8), and the fused pool is reranked against the *original* query on full bodies.
-/// Offline, no coding agent — the local sibling of the Opus search skill.
 #[cfg(feature = "generate")]
 fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     use crate::rewrite::{Kind, Rewriter, Variant};
@@ -1117,13 +992,8 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     let pool = (limit * 4).max(RERANK_POOL_MIN);
     let db = Db::open(&cfg.db_path())?;
 
-    // Fix B: warm the two ONNX models (embedder ~2s, reranker ~0.15s) on background threads so their
-    // cold load overlaps the multi-second LLM decode below instead of running serially after it. The
-    // rewrite→embed→rerank *data* dependency is unchanged; only the independent *model loads* move off
-    // the critical path. NOT a daemon — the threads are joined within this one-shot call and die with
-    // the process (G14). Trades a little peak RAM (all three models briefly resident) for latency. On a
-    // worker panic we rebuild on the main thread, so run_query's "smart unavailable → --rerank"
-    // graceful fallback still holds.
+    // This call owns both threads, which load one model each while the rewriter decodes; an early
+    // error leaves them to end with the process.
     let mut emb_warm: Option<JoinHandle<std::result::Result<Embedder, embed::Error>>> = Some({
         let cache = cfg.cache_dir.clone();
         std::thread::spawn(move || Embedder::new(&cache))
@@ -1133,10 +1003,7 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
         std::thread::spawn(move || Reranker::new(&cache, rerank_context))
     };
 
-    // 1) Expand the query into typed variants. The rewriter is deterministic (fixed seed), so consult
-    //    the cache first (Fix C); a hit skips the LLM entirely — load + decode — which is the big win
-    //    for iterative re-querying. On a miss, run the local LLM (the long pole; the prewarm threads
-    //    load meanwhile), then store the result. The Rewriter is dropped after expanding, freeing RAM.
+    // The rewriter's seed is fixed, so a cached expansion is exact.
     let cache_key = rewrite::expansion_cache_key(q);
     let cached: Option<Vec<Variant>> = db.expansion_cache_get(&cache_key)?.and_then(|json| {
         serde_json::from_str(&json)
@@ -1146,7 +1013,6 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
             .ok()
     });
     let variants = match cached {
-        // Cache hit: rewrite_load_ms / rewrite_decode_ms stay 0.0 — no model was touched.
         Some(v) => v,
         None => {
             let t0 = Instant::now();
@@ -1155,7 +1021,6 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
             let t0 = Instant::now();
             let v = rw.expand(q)?;
             t.rewrite_decode_ms = ms_since(t0);
-            // Best-effort cache write; a failure here just means the next run regenerates.
             if let Err(error) = serde_json::to_string(&v)
                 .map_err(Error::from)
                 .and_then(|json| Ok(db.expansion_cache_put(&cache_key, &json)?))
@@ -1166,8 +1031,6 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
         }
     };
 
-    // 2) One ranked id-list per plan: the original as BM25 + vector, each lex variant via BM25, each
-    //    vec/hyde variant via vector. Load the embedder + open the vector index once (lazily).
     let mut plans: Vec<(bool, &str)> = vec![(false, q), (true, q)];
     for v in &variants {
         let is_vec = match v.kind {
@@ -1186,14 +1049,12 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
                 Some(loaded) => loaded,
                 None => {
                     let t0 = Instant::now();
-                    // Collect the prewarmed embedder (Fix B); join is instant if the thread finished
-                    // during the LLM decode. A worker panic falls back to a foreground build.
+                    // A worker that panicked is replaced by loading here.
                     let emb = match emb_warm.take().map(JoinHandle::join) {
                         Some(Ok(warmed)) => warmed?,
                         Some(Err(_)) | None => Embedder::new(&cfg.cache_dir)?,
                     };
-                    // Forward the explicit oracle flag in every tier. Automatic exact selection still
-                    // handles personal-scale corpora; `--smart --exact` must also force it above cutoff.
+                    // `--exact` must hold above the automatic cutoff too.
                     let vindex = vector::open_for_search(cfg, &db, exact)?;
                     t.embed_load_ms += ms_since(t0);
                     semantic.insert((emb, vindex))
@@ -1219,12 +1080,9 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
             t.retrieval_ms += ms_since(t0);
         }
     }
-    // Retrieval is complete. Release the embedder before widened quadratic-attention inference;
-    // keeping two ONNX sessions resident buys no latency now and materially raises `--smart
-    // --rerank-context` peak memory. The vector sidecar is likewise no longer needed.
+    // Two ONNX sessions in memory at once would raise the peak for nothing.
     drop(semantic);
 
-    // 3) Fuse all lists, hydrate with bodies.
     let t0 = Instant::now();
     let ranked: Vec<Scored> = rrf(&lists, pool)
         .into_iter()
@@ -1245,10 +1103,8 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     let mut actual_rerank_cap = 0;
     t.fuse_ms = ms_since(t0);
 
-    // 4) Rerank against the ORIGINAL query on full bodies, then reorder.
     if !hits.is_empty() {
         let t0 = Instant::now();
-        // Collect the prewarmed reranker (Fix B); a worker panic falls back to a foreground build.
         let mut rr = match rr_warm.join() {
             Ok(r) => r?,
             Err(_) => Reranker::new(&cfg.cache_dir, rerank_context)?,
@@ -1258,15 +1114,12 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
         actual_rerank_cap = cap;
         let t0 = Instant::now();
         let docs = rerank_documents(&db, &rr, q, &hits[..cap])?;
-        let order = rr.rerank(q, &docs)?; // (prefix_index, raw_logit), best-first
+        let order = rr.rerank(q, &docs)?;
         hits = apply_rerank_prefix(hits, cap, order);
         t.rerank_ms = ms_since(t0);
     }
 
-    // Post-rank `--since`/`--source` filter (ADR 0017) — the same separate stage as the plain path,
-    // before truncation so the deeper smart pool can still fill `limit`. RRF/rerank order untouched.
     let mut hits = apply_filters(hits, since, source);
-    // Note-level dedup (ADR 0020), same stage order as the plain path (pool is already 4x here).
     if !chunks {
         hits = dedupe_notes(hits);
     }
@@ -1293,8 +1146,6 @@ fn smart_query(cfg: &Config, query: &Query<'_>) -> Result<Answer> {
     })
 }
 
-/// Drop hits whose path matches the active scope, returning the kept hits and the number elided.
-/// "Remove + notice" semantics: filters the already-ranked top results in place (no backfill).
 fn apply_scope(hits: Vec<Hit>, scope: &Scope) -> (Vec<Hit>, usize) {
     if scope.is_empty() {
         return (hits, 0);
@@ -1308,9 +1159,6 @@ fn apply_scope(hits: Vec<Hit>, scope: &Scope) -> (Vec<Hit>, usize) {
     (kept, elided)
 }
 
-/// Dispatch the retrieval: tier-1 `--smart` (local expand → multi-query fuse → rerank) when the
-/// `generate` feature is built and requested, else the plain (optionally `--rerank`ed) query. A smart
-/// run that can't load its model degrades to `--rerank` with a warning.
 fn run_query(cfg: &Config, request: &Query<'_>, smart: bool) -> Result<Answer> {
     #[cfg(feature = "generate")]
     if smart {
@@ -1380,16 +1228,12 @@ pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
     if relevance_requested && smart {
         return Err(Error::RelevanceWithSmart);
     }
-    // Keep results fresh: an incremental refresh before searching so a just-edited or just-dropped
-    // note is findable. Cheap when nothing changed (mtime fast-path; the model only loads if a file
-    // actually changed). `--no-index` skips it.
     let index_refreshed = if args.no_index {
         false
     } else {
-        // AutoRefresh: an interrupted rebuild is left for an explicit `vagus index` (ADR 0029).
         match index::run(cfg, index::IndexMode::AutoRefresh) {
             Ok(stats) => !stats.deferred,
-            // Ctrl-C during the refresh stops the whole search, not just the refresh.
+            // Ctrl-C stops the search, not only the refresh.
             Err(error) if error.interrupted().is_some() => return Err(error.into()),
             Err(error) => {
                 eprintln!("vagus: index refresh skipped ({error})");
@@ -1397,8 +1241,7 @@ pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
             }
         }
     };
-    // Fingerprint the executable before retrieval as well as the index. A concurrent binary
-    // replacement must not make the completed run claim code bytes this process did not execute.
+    // Taken before retrieval: a binary replaced meanwhile must not be credited with this run.
     let provenance = if args.tick_provenance {
         Some((
             crate::util::executable_fingerprint()?,
@@ -1407,16 +1250,12 @@ pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
     } else {
         None
     };
-    // Discover directory-scoped exclusions by walking up from the CWD, unless `--all` bypasses scoping.
     let scope = if args.all {
         Scope::none()
     } else {
         Scope::discover()
     };
-    // A `--min-score` floor that can actually drop hits lifts the rerank cap (rerank the whole pool)
-    // so the tail shares the head's sigmoid scale — otherwise the relative-to-top floor would drop
-    // every tail-filled slot (raw RRF score vs sigmoid top). A zero/absent floor drops nothing, so it
-    // keeps the fast capped path.
+    // A floor of zero drops nothing, so it keeps the capped path.
     let score_floor = min_score.is_some_and(|f| f > 0.0);
     let mut answer = run_query(
         cfg,
@@ -1438,21 +1277,17 @@ pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
         smart,
     )?;
     let hits = &mut answer.hits;
-    // Explicit quality floor: when supplied, the caller owns tail selection and the adaptive gate
-    // below stays out of the way.
+    // An explicit floor owns the cut, so the tidy cutoff below stays out.
     if let Some(floor) = min_score {
         let top = hits.first().map(|h| h.score).unwrap_or(1.0);
         hits.retain(|h| rel(h.score, top) as f32 >= floor);
     }
-    // Optional bounded semantic floor (ADR 0026/G9e). It is deliberately post-dedup/truncation,
-    // matching --min-score: no backfill, and a positive floor drops hits with no finite cosine.
+    // After truncation, like `--min-score`: no backfill.
     if let Some(floor) = min_relevance {
         hits.retain(|hit| passes_min_relevance(hit, floor));
     }
 
-    // Context tidiness (ADR 0023/G9d): for the plain tier-0 hybrid note path, `--limit` is a ceiling,
-    // not a quota. If a robust RRF score knee separates a high-signal prefix from a real tail, drop
-    // only that suffix. Unsupported/mixed-score modes fail open; --exhaustive restores the old fill.
+    // Only the plain hybrid note list has scores this cutoff understands.
     let tidy_omitted = if !args.exhaustive
         && fusion_supports_adaptive_tidy(FUSION_POLICY)
         && min_score.is_none()
@@ -1477,8 +1312,7 @@ pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
         0
     };
 
-    // Preserve both default human rendering and the stable default JSON Hit shape. Relevance exists
-    // only under explicit opt-in (a floor implies opt-in); ranking/filter decisions above are done.
+    // Relevance shows only on request, so that the default JSON stays the same.
     for hit in hits {
         if relevance_requested {
             hit.relevance_policy = Some(crate::relevance::POLICY);
@@ -1502,7 +1336,7 @@ pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
             "{tidy_omitted} low-signal tail hit(s) omitted by adaptive cutoff (--exhaustive to show)"
         );
         if json {
-            // Preserve stdout as a pure Hit array for skills and scripts (G9a).
+            // stdout stays a pure array of hits.
             eprintln!("vagus: {msg}");
         } else {
             println!("{}", Style::detect().dim(&format!("— {msg}")));
@@ -1514,13 +1348,10 @@ pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
             answer.elided
         );
         if json {
-            // `--json` stdout stays a pure array of Hit; the notice goes to stderr.
             eprintln!("vagus: {msg}");
         } else {
-            // Trailing in-results line, dimmed with the same NO_COLOR/TTY gate emit() uses (Style).
             let st = Style::detect();
             println!("{}", st.dim(&format!("— {msg}")));
-            // Under --verbose, name the inherited config that did the eliding.
             if verbose && let Some(src) = scope.source.as_deref() {
                 println!("{}", st.dim(&format!("  (scope: {})", src.display())));
             }
@@ -1529,10 +1360,6 @@ pub fn run(cfg: &Config, args: &SearchArgs) -> Result<()> {
     Ok(())
 }
 
-// --- human-readable rendering ------------------------------------------------------------------
-
-/// ANSI styling, gated once: color only on a real TTY with NO_COLOR unset (https://no-color.org),
-/// so piped output (and the `--json` skill path) stays plain.
 struct Style {
     on: bool,
 }
@@ -1558,8 +1385,6 @@ impl Style {
     }
 }
 
-/// Display width for human output: real TTY columns, then `$COLUMNS`, then 100. Clamped so neither a
-/// narrow nor an ultrawide terminal produces silly line lengths.
 fn term_width() -> usize {
     if let Some((terminal_size::Width(w), _)) = terminal_size::terminal_size() {
         return (w as usize).clamp(40, 140);
@@ -1573,7 +1398,6 @@ fn term_width() -> usize {
     100
 }
 
-/// Top-level PARA bucket of a vault-relative path (e.g. "10-Projects"); "" if none.
 fn para_bucket(path: &str) -> &str {
     path.split('/')
         .next()
@@ -1581,7 +1405,7 @@ fn para_bucket(path: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Strip a leading `YYYYMMDD-HHMMSS-` stamp (8 digits, '-', 6 digits, '-') if present.
+// The stamp is `YYYYMMDD-HHMMSS-`.
 fn strip_timestamp(s: &str) -> &str {
     let b = s.as_bytes();
     if b.len() > 16
@@ -1596,14 +1420,12 @@ fn strip_timestamp(s: &str) -> &str {
     }
 }
 
-/// Short display title from a vault path: basename minus `.md` and any leading timestamp stamp.
 fn short_title(path: &str) -> String {
     let base = path.rsplit('/').next().unwrap_or(path);
     let base = base.strip_suffix(".md").unwrap_or(base);
     strip_timestamp(base).to_string()
 }
 
-/// Last segment of a `" > "`-joined heading breadcrumb (the deepest, most specific heading).
 fn leaf_heading(heading_path: &str) -> &str {
     heading_path
         .rsplit(" > ")
@@ -1612,7 +1434,6 @@ fn leaf_heading(heading_path: &str) -> &str {
         .trim()
 }
 
-/// Truncate to at most `w` display columns (char count), adding '…' when cut.
 fn truncate_cols(s: &str, w: usize) -> String {
     if w == 0 {
         return String::new();
@@ -1624,7 +1445,6 @@ fn truncate_cols(s: &str, w: usize) -> String {
     format!("{cut}…")
 }
 
-/// Max hits shown per note before collapsing to a "+N more" line.
 const PER_FILE_CAP: usize = 3;
 
 fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
@@ -1636,8 +1456,6 @@ fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
         println!("(no results)");
         return Ok(());
     }
-    // The primary score is used only for the legacy display and the explicitly marked fallback when
-    // a relevance-requested hit has no original-query cosine.
     let top = hits.first().map(|h| h.score).unwrap_or(1.0);
     if show_relevance {
         println!(
@@ -1646,8 +1464,6 @@ fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
     }
 
     if args.verbose || args.full {
-        // Pre-compaction layout: full path, full breadcrumb, no width truncation. With `--full`,
-        // print the entire chunk body; otherwise the (≤200-char) snippet.
         for (i, h) in hits.iter().enumerate() {
             let loc = if h.heading.is_empty() {
                 h.path.clone()
@@ -1686,9 +1502,7 @@ fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
     let st = Style::detect();
     let width = term_width();
 
-    // Group hits by note, preserving best-rank order. RRF interleaves chunks from different notes,
-    // so a note's chunks are NOT contiguous in the ranked list — group explicitly, ordering each
-    // note by its best (first-seen) hit.
+    // RRF interleaves notes, so a note's chunks aren't adjacent.
     let mut order: Vec<&str> = Vec::new();
     let mut groups: HashMap<&str, Vec<&Hit>> = HashMap::new();
     for h in hits {
@@ -1704,7 +1518,6 @@ fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
     for path in order {
         let group = &groups[path];
 
-        // Header (once per note): "▸ <title>  ·  <bucket>", title bold, marker+bucket dim.
         let title = short_title(path);
         let bucket = para_bucket(path);
         let sep = "  ·  ";
@@ -1725,7 +1538,6 @@ fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
             );
         }
 
-        // Hit lines: "  <rel>%  <leaf>  — <snippet>", whole line hard-truncated to one terminal row.
         for h in group.iter().take(PER_FILE_CAP) {
             let prefix = if show_relevance {
                 let (pct, bounded) = relevance_pct(h, top);
@@ -1740,7 +1552,6 @@ fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
                 format!("{leaf}  — {}", h.snippet)
             };
             let body = truncate_cols(&body, width.saturating_sub(prefix.chars().count()));
-            // Bold the leaf heading if it survived truncation intact.
             let body = if !leaf.is_empty() && body.starts_with(leaf) {
                 format!("{}{}", st.bold(leaf), &body[leaf.len()..])
             } else {
@@ -1748,8 +1559,7 @@ fn emit(hits: &[Hit], args: &SearchArgs, show_relevance: bool) -> Result<()> {
             };
             println!("{}{}", st.dim(&prefix), body);
         }
-        // Overflow line, one expression for both modes: chunk mode counts hits beyond the display
-        // cap (`siblings` is never set there); note mode counts the chunks dedup folded (ADR 0020).
+        // `siblings` is set only after dedup, and the display cap only bites without it.
         let more = group.len().saturating_sub(PER_FILE_CAP)
             + group.iter().map(|h| h.siblings.unwrap_or(0)).sum::<usize>();
         if more > 0 {
@@ -1788,7 +1598,6 @@ mod scope_filter_tests {
         }
     }
 
-    /// `hit` plus the note-level filter fields the `--since`/`--source` stage reads (ADR 0017).
     fn hit_meta(path: &str, created: Option<i64>, source: Option<&str>) -> Hit {
         Hit {
             created,
@@ -1797,8 +1606,6 @@ mod scope_filter_tests {
         }
     }
 
-    /// `hit` with a per-chunk id, for the note-level dedup tests where one path yields several
-    /// ranked chunks (ADR 0020).
     fn hit_chunk(path: &str, ord: usize) -> Hit {
         Hit {
             chunk_id: format!("id:{path}#{ord}"),
@@ -1831,8 +1638,6 @@ mod scope_filter_tests {
 
     #[test]
     fn default_json_shape_omits_rerank_and_body() {
-        // The optional `rerank`/`body` fields must not appear when unset, so the default `--json`
-        // shape the skill parses stays byte-identical (G9a).
         let h = hit("30-Resources/rust/d.md");
         let j = serde_json::to_string(&h).unwrap();
         assert!(
@@ -1843,8 +1648,6 @@ mod scope_filter_tests {
             !j.contains("\"body\""),
             "body leaked into default JSON: {j}"
         );
-        // `siblings` is never set under `--chunks`, keeping that mode's JSON byte-identical to
-        // pre-0.7 output (ADR 0020/G9a).
         assert!(
             !j.contains("\"siblings\""),
             "siblings leaked into default JSON: {j}"
@@ -1857,7 +1660,6 @@ mod scope_filter_tests {
             !j.contains("\"relevance_policy\""),
             "opt-in relevance policy leaked into default JSON: {j}"
         );
-        // …but they serialize when populated (the explicit/`--rerank`/`--full`/note-mode paths).
         let mut h2 = hit("30-Resources/rust/d.md");
         h2.rerank = Some(1.5);
         h2.relevance = Some(0.42);
@@ -1945,8 +1747,8 @@ mod scope_filter_tests {
     fn rel_is_relative_to_top() {
         assert_eq!(rel(1.0, 1.0), 100);
         assert_eq!(rel(0.5, 1.0), 50);
-        assert_eq!(rel(2.0, 1.0), 100); // clamped
-        assert_eq!(rel(1.0, 0.0), 100); // top==0 guarded, doesn't divide-by-zero
+        assert_eq!(rel(2.0, 1.0), 100);
+        assert_eq!(rel(1.0, 0.0), 100);
     }
 
     #[test]
@@ -1958,8 +1760,6 @@ mod scope_filter_tests {
 
     #[test]
     fn rrf_equal_scores_have_a_deterministic_modality_neutral_tie_break() {
-        // Mirrored ranks produce exactly equal G8 RRF sums. HashMap iteration is process-random, so
-        // the opaque chunk id is the final tie-break; no source list receives extra weight.
         let lists = vec![
             vec!["b".to_string(), "a".to_string()],
             vec!["a".to_string(), "b".to_string()],
@@ -1973,8 +1773,6 @@ mod scope_filter_tests {
         assert_eq!(rrf(&lists, 10), got, "same input must be repeatable");
     }
 
-    // --- adaptive context tidiness (ADR 0023) -----------------------------------------------------
-
     #[test]
     fn alternate_fusion_cannot_reuse_the_rrf_score_knee() {
         assert!(fusion_supports_adaptive_tidy("rrf_k60"));
@@ -1985,7 +1783,7 @@ mod scope_filter_tests {
     fn source_champion_guard_tracks_only_top_three_channel_ranks() {
         let mut hits = vec![hit("a"), hit("b"), hit("c"), hit("d"), hit("e")];
         hits[1].bm25_rank = Some(3);
-        hits[3].cosine_rank = Some(4); // not protected
+        hits[3].cosine_rank = Some(4);
         assert_eq!(source_champion_through(&hits), 2);
         hits[4].cosine_rank = Some(1);
         assert_eq!(source_champion_through(&hits), 5);
@@ -1993,10 +1791,7 @@ mod scope_filter_tests {
 
     #[test]
     fn tidy_hunter_fixture_keeps_signal_prefix_and_cuts_context() {
-        // Frozen v0.9 exhaustive result scores/body sizes for:
-        //   Hunter was downtrodden at the end
-        // Four independent judges agreed rank 1 alone answers; the conservative cutoff keeps through
-        // rank 7 (including every disputed/supporting hit) and drops only the unanimous trash tail.
+        // Real scores that four judges labelled: every supporting hit is in the first seven.
         let scores = [
             0.032786883,
             0.03175403,
@@ -2038,15 +1833,11 @@ mod scope_filter_tests {
     fn tidy_detects_only_a_guarded_internal_cliff() {
         let clear_head = [1.0, 0.99, 0.98, 0.50, 0.49, 0.48, 0.47, 0.46];
         assert_eq!(tidy_rrf_prefix_len(&clear_head, 0), 3);
-        // A top-three source-list champion beyond the knee makes the cutoff fail open rather than
-        // hiding evidence that RRF can rank low when only one retriever found it.
         assert_eq!(tidy_rrf_prefix_len(&clear_head, 7), clear_head.len());
 
-        // A smooth geometric decay has no outlier relative to its own adjacent gaps.
         let smooth = [1.0, 0.9, 0.81, 0.729, 0.6561, 0.59049, 0.531441, 0.4782969];
         assert_eq!(tidy_rrf_prefix_len(&smooth, 0), smooth.len());
 
-        // Dramatic endpoint cliffs are not enough: both retained head and omitted tail need 3 hits.
         let endpoint_only = [1.0, 0.50, 0.49, 0.48, 0.47, 0.46, 0.45, 0.44, 0.43, 0.01];
         assert_eq!(tidy_rrf_prefix_len(&endpoint_only, 0), endpoint_only.len());
     }
@@ -2073,11 +1864,8 @@ mod scope_filter_tests {
         );
     }
 
-    // --- --since / --source filters (ADR 0017) ----------------------------------------------------
-
     #[test]
     fn since_keeps_in_window_drops_older() {
-        // cutoff = 1000; a chunk exactly at the cutoff survives, one second older drops, NULL drops.
         let hits = vec![
             hit_meta("a.md", Some(1001), None),
             hit_meta("b.md", Some(1000), None),
@@ -2103,10 +1891,9 @@ mod scope_filter_tests {
 
     #[test]
     fn filters_preserve_rank_order_of_survivors() {
-        // apply_filters prunes in place (no reordering, no backfill) — RRF order is untouched (G7/G8).
         let hits = vec![
             hit_meta("first.md", Some(2000), Some("corti")),
-            hit_meta("second.md", Some(500), Some("corti")), // dropped by --since
+            hit_meta("second.md", Some(500), Some("corti")),
             hit_meta("third.md", Some(3000), Some("corti")),
         ];
         let kept = apply_filters(hits, Some(1000), Some("corti"));
@@ -2124,12 +1911,8 @@ mod scope_filter_tests {
         assert_eq!(kept.len(), 2);
     }
 
-    // --- note-level dedup (ADR 0020) ---------------------------------------------------------------
-
     #[test]
     fn note_dedup_keeps_best_chunk_per_note_in_rank_order() {
-        // RRF interleaves chunks from different notes; dedup keeps each note's first-seen
-        // (best-ranked) chunk and preserves the note order — no reordering (G7/G8).
         let hits = vec![
             hit_chunk("a.md", 1),
             hit_chunk("b.md", 1),
@@ -2155,16 +1938,11 @@ mod scope_filter_tests {
         ];
         let kept = dedupe_notes(hits);
         let siblings: Vec<Option<usize>> = kept.iter().map(|h| h.siblings).collect();
-        // Folded chunks are counted on the keeper; a single-chunk note stays None so its JSON is
-        // indistinguishable from chunk-mode output (G9a).
         assert_eq!(siblings, [Some(1), Some(1), None]);
     }
 
     #[test]
     fn folded_source_champion_survives_dedup_and_vetoes_knee() {
-        // The robust knee is after rank 3. The displayed chunk for f.md is rank 6 and is not itself a
-        // source champion; a later sibling is BM25 rank 1. Dedup must fold that private rank into the
-        // keeper so the composed G9c→G9d pipeline fails open instead of dropping the note.
         let specs = [
             ("a.md", 0, 1.00),
             ("b.md", 0, 0.99),
@@ -2207,8 +1985,6 @@ mod scope_filter_tests {
 
     #[test]
     fn note_dedup_after_filters_promotes_surviving_chunk() {
-        // Stage order is load-bearing: filters run first, so a note whose best chunk was dropped by
-        // `--since` is represented by its next surviving chunk, not lost.
         let hits = vec![
             Hit {
                 created: Some(500),
@@ -2226,12 +2002,11 @@ mod scope_filter_tests {
         let kept = dedupe_notes(apply_filters(hits, Some(1000), None));
         let ids: Vec<&str> = kept.iter().map(|h| h.chunk_id.as_str()).collect();
         assert_eq!(ids, ["id:a.md#2", "id:b.md#1"]);
-        assert_eq!(kept[0].siblings, None); // the filtered chunk was never folded, just dropped
+        assert_eq!(kept[0].siblings, None);
     }
 
     #[test]
     fn note_dedup_then_truncate_fills_limit() {
-        // 8 chunks over 5 notes: dedup first, then truncate — `--limit` counts distinct notes.
         let hits = vec![
             hit_chunk("a.md", 1),
             hit_chunk("a.md", 2),
@@ -2249,26 +2024,18 @@ mod scope_filter_tests {
         assert_eq!(kept[0].siblings, Some(2));
     }
 
-    // --- rerank compute cap (ADR 0015) -------------------------------------------------------------
-
     #[test]
     fn rerank_cap_formula_and_floor() {
-        // Pins the ~60→~30 shrink so a silent revert of the cap is caught: (limit*2).max(16), clamped
-        // to the pool.
         assert_eq!(rerank_cap(15, 60, false), 30);
-        assert_eq!(rerank_cap(8, 60, false), 16); // .max(16) floor
+        assert_eq!(rerank_cap(8, 60, false), 16);
         assert_eq!(rerank_cap(4, 60, false), 16);
-        assert_eq!(rerank_cap(15, 10, false), 10); // clamped to a shallow pool
-        // A `--min-score` floor lifts the cap to the whole pool so the un-scored tail can't be floored
-        // out against the sigmoid-scaled head (the recall-fill regression this guards).
+        assert_eq!(rerank_cap(15, 10, false), 10);
         assert_eq!(rerank_cap(15, 60, true), 60);
         assert_eq!(rerank_cap(15, 10, true), 10);
     }
 
     #[test]
     fn rerank_cap_scores_prefix_only_tail_keeps_rrf() {
-        // Only the top `cap` candidates are scored/reordered by the cross-encoder; the tail keeps its
-        // RRF order and score untouched. This is the compute cap that halves the forward passes.
         let mk = |path: &str, rrf: f32| Hit {
             score: rrf,
             relevance: Some(rrf),
@@ -2285,12 +2052,10 @@ mod scope_filter_tests {
         for (i, hit) in hits.iter_mut().enumerate() {
             hit.fusion_rank = Some(i + 1);
         }
-        // Reranker scores the top 2 and flips them (b above a); indices are into the prefix.
         let order = vec![(1, 3.0), (0, -1.0)];
         let out = apply_rerank_prefix(hits, 2, order);
         let paths: Vec<&str> = out.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(paths, ["b.md", "a.md", "c.md", "d.md", "e.md"]);
-        // Prefix carries a rerank logit (+ sigmoid score); the tail has neither.
         assert_eq!(out[0].rerank, Some(3.0));
         assert_eq!(out[1].rerank, Some(-1.0));
         assert_eq!(out[0].rerank_rank, Some(1));
@@ -2305,7 +2070,7 @@ mod scope_filter_tests {
             out.iter().map(|hit| hit.fusion_rank).collect::<Vec<_>>(),
             [Some(2), Some(1), Some(3), Some(4), Some(5)]
         );
-        assert_eq!(out[2].score, 0.03); // tail RRF score untouched
+        assert_eq!(out[2].score, 0.03);
         assert_eq!(out[4].score, 0.01);
         assert_eq!(
             out.iter().map(|hit| hit.relevance).collect::<Vec<_>>(),
@@ -2316,10 +2081,9 @@ mod scope_filter_tests {
 
     #[test]
     fn rerank_cap_beyond_len_reranks_all() {
-        // With fewer hits than the cap, everything is reranked and there is no tail.
         let hits = vec![hit("a.md"), hit("b.md")];
         let order = vec![(1, 2.0), (0, 1.0)];
-        let out = apply_rerank_prefix(hits, 16, order); // cap floored to len
+        let out = apply_rerank_prefix(hits, 16, order);
         let paths: Vec<&str> = out.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(paths, ["b.md", "a.md"]);
         assert!(out.iter().all(|h| h.rerank.is_some()));
@@ -2327,27 +2091,23 @@ mod scope_filter_tests {
 
     #[test]
     fn rerank_cap_then_dedup_fills_limit_from_tail() {
-        // Capping the reranked prefix must not starve note-dedup: the un-reranked tail still carries
-        // enough distinct notes to fill `limit` after dedup — only the compute is capped, not depth.
         let mut hits = vec![
             hit_chunk("a.md", 1),
-            hit_chunk("a.md", 2), // same note as the top hit — dedup folds it
+            hit_chunk("a.md", 2),
             hit_chunk("b.md", 1),
-            // tail, beyond cap=3:
             hit_chunk("c.md", 1),
             hit_chunk("d.md", 1),
         ];
         for (i, hit) in hits.iter_mut().enumerate() {
             hit.fusion_rank = Some(i + 1);
         }
-        let order = vec![(0, 2.0), (1, 1.0), (2, 0.5)]; // rerank the top 3, keep their order
+        let order = vec![(0, 2.0), (1, 1.0), (2, 0.5)];
         let reranked = apply_rerank_prefix(hits, 3, order);
         let mut deduped = dedupe_notes(reranked);
         deduped.truncate(3);
         let paths: Vec<&str> = deduped.iter().map(|h| h.path.as_str()).collect();
-        // Prefix had only 2 distinct notes (a, b); c from the tail fills the 3rd slot.
         assert_eq!(paths, ["a.md", "b.md", "c.md"]);
-        assert_eq!(deduped[0].siblings, Some(1)); // a#2 folded into a
+        assert_eq!(deduped[0].siblings, Some(1));
         assert_eq!(deduped[0].fusion_rank, Some(1));
         assert_eq!(deduped[2].fusion_rank, Some(4));
         assert_eq!(deduped[2].rerank_rank, None, "tail remains unscored");

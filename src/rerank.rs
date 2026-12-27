@@ -1,12 +1,3 @@
-//! In-core cross-encoder reranking via fastembed (`jina-reranker-v1-turbo-en`).
-//!
-//! A cross-encoder is a *scoring* model — the same category as the embedder, on the same `ort`/ONNX
-//! stack vagus already links (no new heavy deps; G11/G13). It re-scores the fused RRF candidate pool
-//! by reading the full chunk body against the query, a precision boost the rank-based RRF floor can't
-//! give. This is the tier-1 reranker (offline, no Claude); see ADR 0015. RRF itself (G8) is untouched.
-//!
-//! Guardrail G10: the model cache dir is set EXPLICITLY (same as the embedder).
-
 use std::io;
 use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
@@ -56,18 +47,13 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// `--rerank-context` is deliberately small: one or two adjacent chunks per side covers section
-/// seams without turning each capped candidate into a whole-note cross-encoder pass (ADR 0015).
+// One or two chunks a side cover a section seam without turning each candidate into a whole note.
 pub const MAX_CONTEXT_RADIUS: usize = 2;
-/// Stable model identity recorded with eval and presentation-tick provenance.
 pub const MODEL_ID: &str = "jinaai/jina-reranker-v1-turbo-en";
 
-/// fastembed 5.14 clamps this model to tokenizer_config.model_max_length=512. Keeping radius zero at
-/// that *effective* limit (rather than the previously requested-but-ignored 1024) preserves the
-/// pre-flag rerank path exactly.
+// fastembed clamps this model to 512, whatever it is asked for.
 const LEGACY_MAX_LENGTH: usize = 512;
-/// A normal indexed chunk targets ~900 estimated tokens. One 1024-token slot per center/neighbor,
-/// including query + special-token headroom, gives 3072 at radius 1 and 5120 at radius 2.
+// A normal chunk is about 900 tokens; the rest is room for the query and the special tokens.
 const TOKENS_PER_CHUNK_SLOT: usize = 1024;
 const MODEL_MAX_LENGTH: usize = 8192;
 const MODEL_CACHE_DIR: &str = "models--jinaai--jina-reranker-v1-turbo-en";
@@ -93,7 +79,6 @@ fn max_length_for(radius: usize) -> Result<usize> {
     }
 }
 
-/// Stable schema-2 eval provenance for the exact rerank input policy (ADR 0024/G27).
 pub fn policy_id(radius: usize) -> Result<String> {
     Ok(format!(
         "capped_prefix_context_{radius}_tokenizer_max_{}",
@@ -101,10 +86,7 @@ pub fn policy_id(radius: usize) -> Result<String> {
     ))
 }
 
-/// Verify the audited ONNX model capacity before overriding fastembed's stale 512-token tokenizer
-/// metadata. The HF ref is written by the same `TextRerank::try_new` call immediately before this
-/// check; refusing a missing/mismatched config is safer than sending an overlong tensor to an unknown
-/// model revision.
+// An unknown model revision is refused rather than sent a tensor longer than it was built for.
 fn verify_model_capacity(cache_dir: &Path, required: usize) -> Result<()> {
     let repo = cache_dir.join(MODEL_CACHE_DIR);
     let revision = std::fs::read_to_string(repo.join("refs/main")).map_err(Error::ReadRevision)?;
@@ -146,9 +128,7 @@ impl Reranker {
             .with_show_download_progress(true);
         let mut model = TextRerank::try_new(opts).map_err(|e| Error::Model(e.into()))?;
 
-        // fastembed clamps the requested length to tokenizer_config.model_max_length (512), although
-        // this pinned Jina model's config and positional embeddings support 8192. Override only for
-        // the explicit widened mode, and only after checking the exact cached revision's capacity.
+        // fastembed clamps to 512 from the tokenizer's metadata, although this model supports 8192.
         let loaded_max = model
             .tokenizer
             .get_truncation()
@@ -181,9 +161,7 @@ impl Reranker {
             model,
             context_radius,
             max_length,
-            // Wider attention is the expensive dimension. Avoid batch-longest padding several
-            // 3k/5k documents to the same shape and bound peak ONNX memory. Radius zero keeps
-            // fastembed's historical default batching for compatibility.
+            // Padding would bring several long documents to one length and raise peak memory.
             batch_size: (context_radius > 0).then_some(1),
         })
     }
@@ -192,12 +170,8 @@ impl Reranker {
         self.context_radius
     }
 
-    /// Build the cross-encoder-only small-to-big document. Whole adjacent chunks are admitted in
-    /// ordinal order only while the *actual model tokenizer's untruncated pair encoding* — query,
-    /// special tokens, center, and neighbors — fits the configured budget. Thus a neighbor can never
-    /// cause the matched center to disappear under encoded truncation. An exceptional atomic chunk
-    /// that alone exceeds the model budget is sent center-only; runtime validation still requires
-    /// the encoded pair to retain center tokens (G20 permits such over-budget fenced code).
+    // A neighbour is added only while the untruncated pair fits, so that truncation can never drop
+    // the matched chunk.
     pub fn prepare_context(
         &self,
         query: &str,
@@ -209,8 +183,7 @@ impl Reranker {
             return Ok(center.to_owned());
         }
 
-        // Clone once per candidate, then disable truncation/padding so every admission decision sees
-        // the true pair length. The production tokenizer remains configured for the final inference.
+        // Truncation is off so that every check sees the true length.
         let mut measuring = self.model.tokenizer.clone();
         measuring.with_truncation(None).map_err(Error::Model)?;
         measuring.with_padding(None);
@@ -221,10 +194,7 @@ impl Reranker {
                 .map_err(Error::Model)
         })?;
 
-        // Validate against the exact configured tokenizer that fastembed will use again in rerank().
-        // For an ordinary center, equality proves no tokenizer truncation occurred. For an oversized
-        // atomic center, require at least one document-sequence token so surrounding text can never
-        // erase the matched chunk entirely.
+        // An oversized chunk must still keep at least one of its own tokens.
         let encoded = self
             .model
             .tokenizer
@@ -248,15 +218,9 @@ impl Reranker {
         Ok(fitted.document)
     }
 
-    /// Score each `(query, doc)` pair; returns `(index_into_docs, raw_score)` best-first.
-    ///
-    /// The score is the raw cross-encoder logit (no sigmoid) — meaningful for *ordering* only.
-    /// Callers map it to a 0–1 display value via [`sigmoid`].
+    // Returns raw logits, which are meaningful for order only.
     pub fn rerank(&mut self, query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
-        // fastembed unifies the query and document string types; pass matching `&str` slices.
         let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
-        // return_documents=false: we already hold the bodies. Widened inputs use batch size one to
-        // bound quadratic-attention memory; radius zero preserves fastembed's historical default.
         let results = self
             .model
             .rerank(query, &refs, false, self.batch_size)
@@ -271,8 +235,6 @@ struct FittedContext {
     center_fits: bool,
 }
 
-/// Pure planner separated from the model wrapper so adversarial budget/order behavior is unit-tested
-/// without downloading an ONNX model. `encoded_len` is production's real tokenizer pair length.
 fn fit_context<F>(
     center: &str,
     before: &[&str],
@@ -292,15 +254,14 @@ where
         });
     }
 
-    let mut kept_before: Vec<&str> = Vec::new(); // chronological order
-    let mut kept_after: Vec<&str> = Vec::new(); // chronological order
+    let mut kept_before: Vec<&str> = Vec::new();
+    let mut kept_after: Vec<&str> = Vec::new();
     let mut document = center.to_owned();
     let mut fitted_len = center_len;
     let mut before_open = true;
     let mut after_open = true;
 
-    // Grow from the center out. If the nearest chunk on one side cannot fit, do not skip over it to
-    // admit a non-adjacent farther chunk; the other side may still grow.
+    // A neighbour that doesn't fit is never skipped to reach a farther one.
     for distance in 0..before.len().max(after.len()) {
         if before_open {
             if let Some(neighbor) = before
@@ -358,7 +319,6 @@ fn render_context(before: &[&str], center: &str, after: &[&str]) -> String {
     parts.join(WINDOW_SEPARATOR)
 }
 
-/// Map a raw cross-encoder logit into (0, 1) for a stable, human-meaningful display score.
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -425,8 +385,6 @@ mod tests {
     #[test]
     fn oversized_neighbor_cannot_push_center_out_of_encoded_budget() {
         let huge = "previous ".repeat(100);
-        // Account for a 3-token query/special-token reserve in the mock pair encoder. The previous
-        // neighbor is rejected; the next neighbor still fits, and the center remains verbatim.
         let fitted = fit_context(
             "CENTER_MARKER answer",
             &[huge.as_str()],

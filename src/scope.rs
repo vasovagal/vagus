@@ -1,47 +1,28 @@
-//! Directory-scoped result exclusion.
-//!
-//! Walks UP the directory tree from the current working directory collecting `.vagus/config.json`
-//! files (with a flat `.vagus.json` fallback), unions their excluded words ("inherited config"),
-//! and drops search hits whose vault-relative path contains an excluded word (case-insensitive
-//! substring). A `"root": true` config seals a directory from its ancestors. The scope is inert
-//! when no config is found, and **any** error (missing CWD, unreadable file, invalid JSON) degrades
-//! to an inert scope — a bad scope file must never fail a search.
-//!
-//! These config files live in the user's *code* directories (e.g. `~/code/viasat/.vagus/`), never
-//! in the iCloud vault (invariant: only Markdown lives in the vault).
-
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// On-disk shape of a `.vagus/config.json`. Unknown keys are ignored so old binaries tolerate new
-/// fields; every field defaults so a `{}` (or partial) file is valid.
+// Unknown keys are ignored: refusing them would show notes that a newer config hides. A missing key
+// excludes nothing.
 #[derive(Debug, Default, Deserialize)]
 struct ScopeFile {
     #[serde(default)]
     exclude: Vec<String>,
-    /// Stop walking up at this directory (`.editorconfig`-style seal).
     #[serde(default)]
     root: bool,
 }
 
-/// A compiled set of exclusion words plus where they came from.
 #[derive(Debug, Default, Clone)]
 pub struct Scope {
-    /// Lowercased, trimmed, deduped excluded words. Empty => inert (excludes nothing).
     words: Vec<String>,
-    /// The nearest config file found while walking up (for an optional diagnostic). `None` if none.
     pub source: Option<PathBuf>,
 }
 
 impl Scope {
-    /// Inert scope — excludes nothing. Used for `--all`, for filing, and when no config is found.
     pub fn none() -> Self {
         Self::default()
     }
 
-    /// Discover by walking up from the process CWD to `$HOME` (inclusive) or the filesystem root.
-    ///
-    /// Never errors in practice: a missing CWD or unreadable/invalid config yields an inert scope.
+    // Any error leaves the scope empty: a bad scope file must never fail a search.
     pub fn discover() -> Self {
         let Ok(start) = std::env::current_dir() else {
             return Self::none();
@@ -49,16 +30,13 @@ impl Scope {
         Self::discover_from(&start, dirs::home_dir().as_deref())
     }
 
-    /// Testable core of [`Scope::discover`]. Walks `start` and its ancestors, unioning each config's
-    /// `exclude` list. Stops *after* visiting `stop` (inclusive), at the filesystem root, or at the
-    /// first config declaring `"root": true`.
     pub fn discover_from(start: &Path, stop: Option<&Path>) -> Self {
         let mut words: Vec<String> = Vec::new();
         let mut source: Option<PathBuf> = None;
         for dir in start.ancestors() {
             if let Some((sf, path)) = read_config(dir) {
                 if source.is_none() {
-                    source = Some(path); // nearest config is the reported source
+                    source = Some(path);
                 }
                 words.extend(sf.exclude);
                 if sf.root {
@@ -72,7 +50,6 @@ impl Scope {
         Self::from_words(words, source)
     }
 
-    /// Hermetic constructor — no filesystem, no CWD. Lowercases, trims, drops empties, dedups.
     pub fn from_words(words: impl IntoIterator<Item = String>, source: Option<PathBuf>) -> Self {
         let mut out: Vec<String> = Vec::new();
         for w in words {
@@ -84,13 +61,11 @@ impl Scope {
         Self { words: out, source }
     }
 
-    /// True when there are no exclusion words (the scope excludes nothing).
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
 
-    /// Opaque behavior identity for provenance grouping. Raw code-directory exclusion words are not
-    /// stored, while unlike scopes cannot be mixed into one rank diagnostic.
+    // A hash: the excluded words are never stored.
     pub fn policy_id(&self) -> String {
         let mut words = self.words.clone();
         words.sort_unstable();
@@ -102,7 +77,6 @@ impl Scope {
         crate::util::sha256_hex(&bytes)
     }
 
-    /// True when `vault_rel` contains any excluded word (case-insensitive substring on the path).
     pub fn is_excluded(&self, vault_rel: &str) -> bool {
         if self.words.is_empty() {
             return false;
@@ -112,8 +86,6 @@ impl Scope {
     }
 }
 
-/// Try `<dir>/.vagus/config.json`, then a flat `<dir>/.vagus.json`. Returns the first that exists and
-/// parses; invalid JSON is reported to stderr and skipped (never fatal).
 fn read_config(dir: &Path) -> Option<(ScopeFile, PathBuf)> {
     for cand in [
         dir.join(".vagus").join("config.json"),
@@ -134,8 +106,6 @@ fn read_config(dir: &Path) -> Option<(ScopeFile, PathBuf)> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
-
-    // --- predicate tests (hermetic: no filesystem) -----------------------------------------------
 
     fn scope(words: &[&str]) -> Scope {
         Scope::from_words(words.iter().map(|s| s.to_string()), None)
@@ -203,11 +173,8 @@ mod tests {
         assert!(!a.policy_id().contains("viasat"));
     }
 
-    // --- discovery tests (real temp dirs, never the real CWD/$HOME) ------------------------------
-
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-    /// A unique temp dir, removed on drop.
     struct TmpDir(PathBuf);
     impl TmpDir {
         fn new() -> Self {

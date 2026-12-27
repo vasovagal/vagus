@@ -1,9 +1,3 @@
-//! Fail-closed path identity and containment helpers.
-//!
-//! Paths used for the vault, derived data, caches, and explicit exports may be relative, missing, or
-//! spelled through symlink aliases. Canonicalizing only an existing prefix loses the unresolved suffix;
-//! comparing only lexical paths misses aliases. These helpers do both without creating anything.
-
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -29,20 +23,18 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// Resolve `path` from the process current directory, canonicalizing its nearest existing ancestor
-/// and retaining every unresolved suffix component.
 pub fn resolve(path: &Path) -> Result<PathBuf> {
     let cwd = std::env::current_dir().map_err(Error::CurrentDir)?;
     resolve_from(path, &cwd)
 }
 
-/// Testable form of [`resolve`] with an explicit current directory for relative paths.
+// Canonicalizing only the part that exists would lose the rest, and comparing only lexical paths
+// would miss aliases.
 pub fn resolve_from(path: &Path, cwd: &Path) -> Result<PathBuf> {
     let absolute = absolute_from(path, cwd)?;
     resolve_existing_ancestor(&absolute)
 }
 
-/// Lexically normalize an absolute or cwd-relative path without requiring it to exist.
 pub fn absolute_from(path: &Path, cwd: &Path) -> Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -69,14 +61,12 @@ pub fn absolute_from(path: &Path, cwd: &Path) -> Result<PathBuf> {
     Ok(clean)
 }
 
-/// Whether either resolved path is equal to or nested below the other.
 pub fn overlap(a: &Path, b: &Path) -> Result<bool> {
     let a = resolve(a)?;
     let b = resolve(b)?;
     Ok(a.starts_with(&b) || b.starts_with(&a))
 }
 
-/// Whether `child` resolves to `parent` or a descendant of it.
 pub fn at_or_within(child: &Path, parent: &Path) -> Result<bool> {
     Ok(resolve(child)?.starts_with(resolve(parent)?))
 }
