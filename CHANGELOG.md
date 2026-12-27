@@ -18,6 +18,7 @@ entries above it accumulate under **Unreleased** until the next `vX.Y.Z` tag.
   `vagus reindex` can't remove. Other messages, exit codes and all `--json` output are unchanged.
 - **`vagus-plugin-protocol` and `vagus-plugin` 0.2.0:** `Event::to_line` returns a `Result`. The wire
   format is unchanged.
+
 ### Fixed
 
 - **The Linux x86_64 build starts on Ubuntu 24.04 again.** 0.15.1 needs glibc 2.43, because GitHub's
